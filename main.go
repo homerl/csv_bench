@@ -1,0 +1,1464 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/csv"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"math/rand"
+	"net/http"
+	"os"
+	"sort"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+
+	"gopkg.in/yaml.v3"
+)
+
+// --- Config structures ---
+
+type DatasetConfig struct {
+	FilenamePattern string   `yaml:"filename_pattern"`
+	ProblemColumns  []string `yaml:"problem_columns"`
+	AnswerColumns   []string `yaml:"answer_columns"`
+	OptionColumns   []string `yaml:"option_columns"`
+	Prompt          string   `yaml:"prompt"`
+	ExtractRegex    string   `yaml:"extract_regex"`
+	CompareMode     string   `yaml:"compare_mode"` // exact / normalized / case_insensitive
+}
+
+type Config struct {
+	Datasets map[string]*DatasetConfig `yaml:"datasets"`
+}
+
+// --- Runtime config cache ---
+
+var globalConfig *Config
+var compiledRegex map[string]*regexp.Regexp
+
+func loadConfig(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read config file: %v", err)
+	}
+	var cfg Config
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("failed to parse config file: %v", err)
+	}
+	return &cfg, nil
+}
+
+func compileRegexes(cfg *Config) map[string]*regexp.Regexp {
+	m := make(map[string]*regexp.Regexp)
+	for name, dc := range cfg.Datasets {
+		if dc.ExtractRegex != "" {
+			re, err := regexp.Compile(dc.ExtractRegex)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "warning: regex compile failed for type %s: %v\n", name, err)
+				continue
+			}
+			m[name] = re
+		}
+	}
+	return m
+}
+
+// --- Data structures ---
+
+type Question struct {
+	RowNumber int      // 1-indexed CSV row number of this question (header = row 1); stable across runs even if the CSV contains blank rows
+	Raw       []string // raw CSV row (unused, keep for future)
+	Problem   string   // problem text
+	Options   []string // multiple-choice options (choice type only)
+	Answers   []string // correct answers (all matched answer_columns values, any match counts as correct)
+	Dataset   string   // source dataset name
+	RawNoAns  string   // raw CSV row with answer columns removed (sent to LLM)
+	HeaderCSV string   // CSV header with answer columns removed (helps LLM understand columns)
+}
+
+type ResultRecord struct {
+	Dataset     string   `json:"dataset"`
+	QuestionID  int      `json:"question_id"`
+	Problem     string   `json:"problem"`
+	CorrectAns  string   `json:"correct_answer"`
+	Model       string   `json:"model"`
+	Temperature *float64 `json:"temperature,omitempty"`
+	MaxTokens   int      `json:"max_tokens,omitempty"`
+	BaseURL     string   `json:"base_url"`
+	ModelAns    string   `json:"model_answer"`
+	Extracted   string   `json:"extracted_answer"`
+	Correct     *bool    `json:"correct,omitempty"` // nil means not judged, needs manual check
+	RetryCount  int      `json:"retry_count"`
+	Error       string   `json:"error,omitempty"`
+	Timestamp   string   `json:"timestamp"`
+}
+
+type APIRequest struct {
+	Model       string       `json:"model"`
+	Messages    []APIMessage `json:"messages"`
+	Temperature *float64     `json:"temperature,omitempty"`
+	MaxTokens   int          `json:"max_tokens,omitempty"`
+}
+
+type APIMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+func main() {
+	// CLI parameters
+	dataset := flag.String("dataset", "", "CSV file path (e.g. AIME_2026.csv)")
+	offset := flag.String("offset", "1", "Start CSV row or question IDs (1-indexed, header = row 1), supports: single(1), comma-separated(50,51,53), range(127-133); mixed(50,51,127-133,33)")
+	count := flag.Int("count", 0, "Process only N questions (0=all)")
+	random := flag.Int("random", 0, "Randomly pick N questions (0=sequential all)")
+	appendFile := flag.String("append", "", "Append mode: read success records from the given results file, skip successful ones")
+	rejudge := flag.String("rejudge", "", "Re-judge a results file in place (path to results file, no API call)")
+	apiKey := flag.String("api-key", os.Getenv("OPENAI_API_KEY"), "OpenAI API Key (default: $OPENAI_API_KEY if set)")
+	apiKeyFile := flag.String("api-key-file", "", "Read API key from a file (overrides -api-key and $OPENAI_API_KEY)")
+	baseURL := flag.String("base-url", envOr("OPENAI_BASE_URL", "https://api.openai.com/v1"), "API base URL (default: $OPENAI_BASE_URL, else https://api.openai.com/v1)")
+	model := flag.String("model", "gpt-4o", "Model name")
+	tempStr := flag.String("temp", "", "Temperature (empty = use model default)")
+	maxTokens := flag.Int("max-tokens", 0, "Max tokens in response (0=server default)")
+	dsType := flag.String("t", "", "Test type: aime/math mmlu/choice fillin(FillInEval), leave empty for auto-detect")
+	debugLevel := flag.Int("d", 0, "Debug level: 0=off, 1=print API request/response JSON")
+	timeout := flag.Int("timeout", 0, "API timeout in seconds (0=no limit, default 0)")
+	outFlag := flag.String("o", "", "Output results file path (directory and/or name). If a directory is given (ends with / or exists as a dir), the default filename is used inside it; if a full path is given, it is used as-is. Default: <dataset>_<model>_<timestamp>.txt in current directory")
+	configFile := flag.String("config", "config.yaml", "Config file path (alias: -f)")
+	shortConfig := flag.String("f", "", "Config file path (short for -config, overrides -config if both set)")
+	flag.Parse()
+
+	// -f overrides -config
+	if *shortConfig != "" {
+		*configFile = *shortConfig
+	}
+
+	// API key resolution: -api-key-file > -api-key (which already defaults to $OPENAI_API_KEY)
+	if *apiKeyFile != "" {
+		keyData, err := os.ReadFile(*apiKeyFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: failed to read api key file %s: %v\n", *apiKeyFile, err)
+			os.Exit(1)
+		}
+		*apiKey = strings.TrimSpace(string(keyData))
+	}
+
+	// Load config (needed for both rejudge and normal modes)
+	cfg, err := loadConfig(*configFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+	globalConfig = cfg
+	compiledRegex = compileRegexes(cfg)
+
+	// rejudge mode: locally re-extract and re-judge records from a results file (no API call)
+	if *rejudge != "" {
+		runRejudge(*rejudge)
+		return
+	}
+
+	// resultsFile: local variable, set by -append or auto-generated
+	resultsFile := ""
+
+	// Parse temperature: nil means not set (use model default)
+	var tempPtr *float64
+	if *tempStr != "" {
+		t, err := strconv.ParseFloat(*tempStr, 64)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: invalid temperature value: %s\n", *tempStr)
+			os.Exit(1)
+		}
+		tempPtr = &t
+	}
+
+	if *apiKey == "" {
+		fmt.Println("Usage: csv_bench -dataset <csv> -api-key <key> [options]")
+		fmt.Println("")
+		fmt.Println("Dataset:")
+		fmt.Println("  -dataset    CSV file path")
+		fmt.Println("  -offset     Start CSV row or question IDs (1-indexed, header = row 1), supports:")
+		fmt.Println("              single: 1          → start from CSV row 1 (first data row)")
+		fmt.Println("              list:   50,51,53   → only these three CSV rows")
+		fmt.Println("              range:  127-133    → CSV rows 127 to 133")
+		fmt.Println("              mixed:  50,127-133,33 → combine above")
+		fmt.Println("  -count N    Process only N questions (0=all)")
+		fmt.Println("  -random N   Randomly pick N questions")
+		fmt.Println("  -append <file>  Read success records from <file>, skip successful ones")
+		fmt.Println("                  validates dataset and model match")
+		fmt.Println("              fill mode (-count/-random): actual count = N - already succeeded")
+		fmt.Println("              explicit mode (-offset list/range): complete all offset-specified questions")
+		fmt.Println("")
+		fmt.Println("Re-judge (no API call, no -api-key needed):")
+		fmt.Println("  -rejudge <file>  Re-extract and re-judge answers in a results file in place")
+		fmt.Println("")
+		fmt.Println("API:")
+		fmt.Println("  -api-key    API key")
+		fmt.Println("  -base-url   API URL (default https://api.openai.com/v1)")
+		fmt.Println("  -model      Model name (default gpt-4o)")
+		fmt.Println("  -temp       Temperature (empty = use model default)")
+		fmt.Println("  -max-tokens Max output tokens (0=server default, default 0)")
+		fmt.Println("  -t          Test type: aime/math mmlu/choice fillin(FillInEval), leave empty for auto-detect")
+		fmt.Println("  -d N        Debug level: 0=off, 1=print API request/response JSON")
+		fmt.Println("  -timeout    API timeout in seconds (0=no limit, default 0)")
+		fmt.Println("")
+		fmt.Println("Output:")
+		fmt.Println("  Results file: <dataset>_<model>_<timestamp>.txt by default")
+		fmt.Println("  -o <path>    Custom output path: a directory (e.g. ./out/ or /tmp/res) keeps the")
+		fmt.Println("                default filename inside it; a full file path is used as-is")
+		fmt.Println("  -append <file> uses the given file as results (read + write)")
+		fmt.Println("  -config, -f Config file path (default config.yaml)")
+		os.Exit(1)
+	}
+
+	if *dataset == "" {
+		fmt.Fprintf(os.Stderr, "error: please specify -dataset or -rejudge\n")
+		os.Exit(1)
+	}
+
+	// Determine append mode from -append flag
+	isAppend := *appendFile != ""
+	if isAppend {
+		resultsFile = *appendFile
+	}
+
+	// Set default results file: <dataset_basename>_<model>_<timestamp>.txt
+	if resultsFile == "" {
+		dsName := sanitizeFilename(*dataset)
+		modelName := sanitizeModelName(*model)
+		defaultName := dsName + "_" + modelName + "_" + strconv.FormatInt(time.Now().Unix(), 10) + ".txt"
+		if *outFlag != "" {
+			// -o: if it looks like a directory (ends with / or exists as a dir),
+			// put the default filename inside it; otherwise treat it as a full file path.
+			isDir := strings.HasSuffix(*outFlag, "/")
+			if !isDir {
+				if fi, err := os.Stat(*outFlag); err == nil && fi.IsDir() {
+					isDir = true
+				}
+			}
+			if isDir {
+				resultsFile = *outFlag + defaultName
+			} else {
+				resultsFile = *outFlag
+			}
+			// Make sure the parent directory exists (for dir-style -o like ./out/)
+			dir := filepath.Dir(resultsFile)
+			if dir != "" && dir != "." {
+				if err := os.MkdirAll(dir, 0755); err != nil {
+					fmt.Fprintf(os.Stderr, "error: failed to create output directory %s: %v\n", dir, err)
+					os.Exit(1)
+				}
+			}
+		} else {
+			resultsFile = defaultName
+		}
+	}
+	fmt.Printf("Results file: %s\n", resultsFile)
+
+	// -append mode: read existing success records; non-append mode clears the results file
+	var successRecords map[int]*ResultRecord // question_id -> record
+	if isAppend {
+		allRecs := loadAllRecords(resultsFile)
+		if len(allRecs) == 0 {
+			fmt.Fprintf(os.Stderr, "error: no records found in %s\n", resultsFile)
+			os.Exit(1)
+		}
+		// Validate dataset/model/base_url consistency across ALL records (not just the
+		// first one), so records from a different model/dataset mixed into the file are caught.
+		for i := range allRecs {
+			if allRecs[i].Dataset != *dataset {
+				fmt.Fprintf(os.Stderr, "error: -append dataset mismatch: record #%d (question_id %d) in results file has dataset %q but -dataset is %q\n", i+1, allRecs[i].QuestionID, allRecs[i].Dataset, *dataset)
+				os.Exit(1)
+			}
+			if allRecs[i].Model != *model {
+				fmt.Fprintf(os.Stderr, "error: -append model mismatch: record #%d (question_id %d) in results file has model %q but -model is %q\n", i+1, allRecs[i].QuestionID, allRecs[i].Model, *model)
+				os.Exit(1)
+			}
+			if allRecs[i].BaseURL != *baseURL {
+				fmt.Fprintf(os.Stderr, "error: -append base_url mismatch: record #%d (question_id %d) in results file has base_url %q but -base-url is %q\n", i+1, allRecs[i].QuestionID, allRecs[i].BaseURL, *baseURL)
+				os.Exit(1)
+			}
+		}
+		// temperature / max_tokens are recorded per record; differences only affect
+		// newly run questions, so they are warnings (not errors) on resume.
+		if allRecs[0].Temperature != nil && tempPtr != nil && *allRecs[0].Temperature != *tempPtr {
+			fmt.Fprintf(os.Stderr, "Warning: -temp mismatch: results file was produced with temperature %v but -temp is %v (only affects newly run questions)\n", *allRecs[0].Temperature, *tempPtr)
+		} else if allRecs[0].Temperature == nil && tempPtr != nil {
+			fmt.Fprintf(os.Stderr, "Warning: results file was produced without explicit temperature but -temp is %v (only affects newly run questions)\n", *tempPtr)
+		} else if allRecs[0].Temperature != nil && tempPtr == nil {
+			fmt.Fprintf(os.Stderr, "Warning: results file was produced with temperature %v but no -temp given this run (only affects newly run questions)\n", *allRecs[0].Temperature)
+		}
+		if allRecs[0].MaxTokens != *maxTokens {
+			fmt.Fprintf(os.Stderr, "Warning: -max-tokens mismatch: results file was produced with max_tokens %d but -max-tokens is %d (only affects newly run questions)\n", allRecs[0].MaxTokens, *maxTokens)
+		}
+
+		successRecords = make(map[int]*ResultRecord)
+		for i := range allRecs {
+			if allRecs[i].ModelAns != "" {
+				successRecords[allRecs[i].QuestionID] = &allRecs[i]
+			}
+		}
+		fmt.Printf("Read %d success records from %s (dataset=%s, model=%s)\n", len(successRecords), resultsFile, allRecs[0].Dataset, allRecs[0].Model)
+	} else {
+		successRecords = make(map[int]*ResultRecord)
+		os.Remove(resultsFile)
+	}
+
+	// Detect dataset type
+	var dsTypeStr string
+	if *dsType != "" {
+		dsTypeStr = normalizeType(*dsType)
+	} else {
+		dsTypeStr = detectDatasetType(*dataset)
+	}
+	// Note: no -t consistency check on resume. The results file records the dataset
+	// CSV name (validated above), which already pins down the question bank; re-running
+	// with a different -t is allowed and simply re-extracts/re-judges with that type.
+	// Validate type exists in config
+	if _, ok := cfg.Datasets[dsTypeStr]; !ok {
+		if dsTypeStr == "" {
+			fmt.Fprintf(os.Stderr, "error: could not auto-detect test type for filename %q — no matching filename_pattern in %s\n", *dataset, *configFile)
+		} else {
+			fmt.Fprintf(os.Stderr, "error: unknown test type '%s', please configure in %s or specify with -t\n", dsTypeStr, *configFile)
+		}
+		// List available types
+		fmt.Fprintf(os.Stderr, "Available types: ")
+		first := true
+		for name := range cfg.Datasets {
+			if !first {
+				fmt.Fprintf(os.Stderr, ", ")
+			}
+			fmt.Fprintf(os.Stderr, "%s", name)
+			first = false
+		}
+		fmt.Fprintln(os.Stderr)
+		os.Exit(1)
+	}
+	fmt.Printf("Dataset type: %s\n", dsTypeStr)
+
+	// Load questions (needs dsTypeStr for correct column detection)
+	questions, err := loadQuestions(*dataset, dsTypeStr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to load CSV: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("Loaded %d questions\n", len(questions))
+
+	// Build the question_id -> question slice index map. question_id is the real
+	// CSV row number (header = row 1), so blank rows in the CSV do not shift IDs.
+	qIdxByID := make(map[int]int, len(questions))
+	for i, q := range questions {
+		qIdxByID[q.RowNumber] = i
+	}
+
+	// Determine question indices to process
+	// Parse offset
+	offsetIndices := parseOffset(*offset)
+	indices, unknownQIDs := selectQuestions(questions, qIdxByID, offsetIndices, *count, *random, successRecords, *offset)
+	if isAppend && len(unknownQIDs) > 0 {
+		fmt.Fprintf(os.Stderr, "Warning: %d record(s) in the results file have no matching question in the CSV (e.g. qid %v); they are kept in the file but not counted as completed\n", len(unknownQIDs), unknownQIDs[:min(len(unknownQIDs), 5)])
+	}
+	if len(indices) == 0 {
+		fmt.Println("No questions to process")
+		return
+	}
+	// Print skipped question IDs in append mode
+	if isAppend && len(successRecords) > 0 {
+		skippedQIDs := make([]int, 0)
+		for qid := range successRecords {
+			if _, ok := qIdxByID[qid]; ok {
+				skippedQIDs = append(skippedQIDs, qid)
+			}
+		}
+		sort.Slice(skippedQIDs, func(i, j int) bool { return skippedQIDs[i] < skippedQIDs[j] })
+		// Truncate long lists so a huge results file does not flood the terminal
+		if len(skippedQIDs) > 200 {
+			fmt.Printf("Skipping %d already-done questions (CSV rows: %v ... and %d more)\n", len(skippedQIDs), skippedQIDs[:200], len(skippedQIDs)-200)
+		} else {
+			fmt.Printf("Skipping %d already-done questions (CSV rows: %v)\n", len(skippedQIDs), skippedQIDs)
+		}
+	}
+	fmt.Printf("Will process %d questions\n", len(indices))
+
+	// Process questions one by one
+	client := makeHTTPClient(*timeout)
+	dc := cfg.Datasets[dsTypeStr]
+	re := compiledRegex[dsTypeStr]
+
+	// Collect all results (success records + new test results)
+	for i, idx := range indices {
+		q := questions[idx]
+		questionID := q.RowNumber // real CSV row number (header = row 1)
+
+		fmt.Printf("\n========== Question %d/%d (CSV row %d) ==========\n", i+1, len(indices), questionID)
+		fmt.Printf("Problem: %.200s...\n", q.Problem)
+
+		correctAnsStr := strings.Join(q.Answers, "; ")
+
+		record := ResultRecord{
+			Dataset:     *dataset,
+			QuestionID:  questionID,
+			Problem:     q.Problem,
+			CorrectAns:  correctAnsStr,
+			Model:       *model,
+			Temperature: tempPtr,
+			MaxTokens:   *maxTokens,
+			BaseURL:     *baseURL,
+			Timestamp:   time.Now().Format(time.RFC3339),
+		}
+
+		// API call (with retry)
+		modelAns := ""
+		lastErr := ""
+		for retry := 0; retry < 3; retry++ {
+			if retry > 0 {
+				fmt.Printf("  Retry %d/3 ...\n", retry+1)
+				time.Sleep(time.Duration(retry+1) * 2 * time.Second)
+			}
+			// Build prompt from config template
+			prompt := buildPrompt(dc, dsTypeStr, q)
+			resp, err := callAPI(client, *baseURL, *apiKey, *model, prompt, tempPtr, *maxTokens, *debugLevel)
+			if err != nil {
+				lastErr = err.Error()
+				continue
+			}
+			if strings.TrimSpace(resp) == "" {
+				lastErr = "API returned empty content"
+				continue
+			}
+			modelAns = resp
+			record.RetryCount = retry
+			break
+		}
+		if modelAns == "" {
+			record.RetryCount = 3
+			record.Error = lastErr
+		}
+
+		record.ModelAns = modelAns
+
+		if modelAns == "" {
+			fmt.Printf("  [ERROR] API call failed after 3 retries\n")
+		} else {
+			fmt.Printf("  Model answer: %.300s...\n", modelAns)
+
+			// Extract answer (using configured regex)
+			extracted := extractAnswer(modelAns, re)
+			record.Extracted = extracted
+			fmt.Printf("  Extracted: %q  Expected: %q\n", extracted, correctAnsStr)
+
+			// Judge correctness: iterate all answer columns, any match counts as correct (using configured compare_mode)
+			if extracted != "" {
+				correct := false
+				for _, ans := range q.Answers {
+					if compareAnswer(extracted, ans, dc.CompareMode) {
+						correct = true
+						break
+					}
+				}
+				record.Correct = &correct
+				if correct {
+					fmt.Printf("  [CORRECT]\n")
+				} else {
+					fmt.Printf("  [WRONG]\n")
+				}
+			} else {
+				fmt.Printf("  [UNCHECKED - cannot extract answer, needs manual check]\n")
+				// The model did answer but the regex failed to extract; this record is
+				// still treated as completed (ModelAns non-empty). It can be recovered
+				// later with -rejudge once a better regex is configured.
+				fmt.Printf("  Note: counted as done; use -rejudge if you improve the extraction regex\n")
+			}
+		}
+
+		// Store record in map and write immediately so -append can recover from crash
+		successRecords[questionID] = &record
+		appendResult(resultsFile, record)
+	}
+
+	// Write final complete file (overwrite with sorted results)
+	writeAllResults(resultsFile, successRecords)
+
+	// Final summary
+	printSummary(resultsFile)
+}
+
+// --- HTTP Client factory ---
+
+func makeHTTPClient(timeoutSec int) *http.Client {
+	if timeoutSec <= 0 {
+		return &http.Client{} // no timeout
+	}
+	return &http.Client{Timeout: time.Duration(timeoutSec) * time.Second}
+}
+
+// --- Rejudge: locally re-extract and re-judge records from a results file (no API call) ---
+
+func runRejudge(resultsFile string) {
+	records := loadAllRecords(resultsFile)
+	if len(records) == 0 {
+		fmt.Fprintf(os.Stderr, "error: no records found in %s\n", resultsFile)
+		os.Exit(1)
+	}
+
+	// Infer dataset type from the dataset field of the first record
+	dsType := detectDatasetType(records[0].Dataset)
+	dc := globalConfig.Datasets[dsType]
+	if dc == nil {
+		fmt.Fprintf(os.Stderr, "error: unknown dataset type '%s' (dataset %q), cannot re-judge\n", dsType, records[0].Dataset)
+		os.Exit(1)
+	}
+	re := compiledRegex[dsType]
+	fmt.Printf("Results file: %s (dataset type: %s)\n", resultsFile, dsType)
+
+	// Re-judge each record; dedup by question_id (last record wins), rewrite sorted
+	byID := make(map[int]*ResultRecord)
+	judged, unextractable, noAnswer := 0, 0, 0
+	for i := range records {
+		r := records[i]
+		if r.ModelAns == "" {
+			noAnswer++
+		} else if re != nil {
+			extracted := extractAnswer(r.ModelAns, re)
+			r.Extracted = extracted
+			if extracted != "" {
+				// CorrectAns may have multiple answers joined by "; ", any match counts as correct
+				correct := false
+				for _, ans := range strings.Split(r.CorrectAns, "; ") {
+					if compareAnswer(extracted, strings.TrimSpace(ans), dc.CompareMode) {
+						correct = true
+						break
+					}
+				}
+				r.Correct = &correct
+				judged++
+			} else {
+				r.Correct = nil // cannot extract, needs manual check
+				unextractable++
+			}
+		}
+		byID[r.QuestionID] = &r
+	}
+
+	writeAllResults(resultsFile, byID)
+	fmt.Printf("Re-judged %d records: %d judged, %d unextractable (manual check), %d without model answer\n",
+		len(records), judged, unextractable, noAnswer)
+	printSummary(resultsFile)
+}
+
+// Load all records from results.txt
+// loadAllRecords reads all complete records from a results file. Corrupted or
+// truncated records (e.g. the process was killed mid-write) are discarded with a
+// warning; their questions will be re-run on resume.
+func loadAllRecords(path string) []ResultRecord {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	var records []ResultRecord
+	scanner := newJSONScanner(f)
+	num := 0
+	for scanner.Next() {
+		num++
+		var record ResultRecord
+		if err := json.Unmarshal(scanner.Record(), &record); err == nil {
+			records = append(records, record)
+		} else {
+			fmt.Fprintf(os.Stderr, "Warning: record #%d in %s is corrupted or truncated and was discarded; its question will be re-run\n", num, path)
+		}
+	}
+	return records
+}
+
+// --- Prompt builder (from config) ---
+
+func isSingleLetter(s string) bool {
+	return len(s) == 1 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z'))
+}
+
+func isDecimalInt(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, ch := range s {
+		if ch < '0' || ch > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// labelRange returns the option label range for n options, e.g. 4 -> "A through D"
+func labelRange(n int) string {
+	if n <= 0 || n > 26 {
+		return "A through Z"
+	}
+	return fmt.Sprintf("A through %c", 'A'+rune(n-1))
+}
+
+func buildPrompt(dc *DatasetConfig, dsType string, q Question) string {
+	if dc.Prompt != "" {
+		return fmt.Sprintf(dc.Prompt, q.HeaderCSV, q.RawNoAns, labelRange(len(q.Options)))
+	}
+
+	// Ultimate fallback: send raw data directly
+	return fmt.Sprintf("Problem:\n%s\n\nData:\n%s", q.HeaderCSV, q.RawNoAns)
+}
+
+// --- CSV loading ---
+
+func loadQuestions(path string, dsType string) ([]Question, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	reader := csv.NewReader(f)
+	reader.LazyQuotes = true
+	reader.TrimLeadingSpace = true
+	// Do not limit field count
+	reader.FieldsPerRecord = -1
+
+	allRows, err := reader.ReadAll()
+	if err != nil {
+		return nil, err
+	}
+	if len(allRows) < 2 {
+		return nil, fmt.Errorf("CSV has no data rows")
+	}
+
+	// Get column name candidates from config
+	dc := globalConfig.Datasets[dsType]
+	if dc == nil {
+		return nil, fmt.Errorf("unknown dataset type: %s", dsType)
+	}
+
+	header := allRows[0]
+	probIdx, _, optIdx := findColumns(header, dc)
+
+	// Find all answer-related column indices (sorted by config priority, preserving order)
+	ansIndices := make(map[int]bool)
+	var ansIdxs []int // matched answer column indices, preserving config priority order
+	for _, ac := range dc.AnswerColumns {
+		acLower := strings.ToLower(ac)
+		for i, col := range header {
+			if strings.ToLower(strings.TrimSpace(col)) == acLower {
+				if !ansIndices[i] {
+					ansIndices[i] = true
+					ansIdxs = append(ansIdxs, i)
+				}
+				break
+			}
+		}
+	}
+
+	if len(ansIdxs) == 0 {
+		return nil, fmt.Errorf("no answer column found in header (tried: %s)", strings.Join(dc.AnswerColumns, ", "))
+	}
+
+	// choice type only: if the matched answer columns contain digits but no
+	// letters at all, convert numeric indices to letters. The base (0-based or
+	// 1-based) is inferred per column from its minimum value: min==0 -> 0->A,
+	// min==1 -> 1->A. If any column has letter values, keep everything as-is.
+	var ansBase map[int]int // answer col index -> base (0 or 1)
+	if dsType == "choice" {
+		anyLetter := false
+		allNumeric := true
+		colMin := make(map[int]int)
+		colMax := make(map[int]int)
+		for _, ai := range ansIdxs {
+			colHasLetter := false
+			mn, mx := -1, -1
+			for i := 1; i < len(allRows); i++ {
+				if ai >= len(allRows[i]) {
+					continue
+				}
+				v := strings.TrimSpace(allRows[i][ai])
+				if v == "" {
+					continue
+				}
+				if isSingleLetter(v) {
+					colHasLetter = true
+					continue
+				}
+				if !isDecimalInt(v) {
+					allNumeric = false
+					continue
+				}
+				n, _ := strconv.Atoi(v)
+				if mn < 0 || n < mn {
+					mn = n
+				}
+				if n > mx {
+					mx = n
+				}
+			}
+			if colHasLetter {
+				anyLetter = true
+			}
+			colMin[ai], colMax[ai] = mn, mx
+		}
+		if allNumeric && !anyLetter {
+			ansBase = make(map[int]int)
+			for _, ai := range ansIdxs {
+				mn := colMin[ai]
+				if mn < 0 {
+					continue // column entirely empty, nothing to convert
+				}
+				var base int
+				switch mn {
+				case 0:
+					base = 0
+				case 1:
+					base = 1
+				default:
+					return nil, fmt.Errorf("cannot infer index base for answer column (min value %d is not 0 or 1)", mn)
+				}
+				if colMax[ai] >= 26 {
+					return nil, fmt.Errorf("answer index out of range (max value %d exceeds 26 options)", colMax[ai])
+				}
+				ansBase[ai] = base
+			}
+		}
+	}
+
+	// Build header without answer columns (using CSV writer to preserve format)
+	var headerBuf strings.Builder
+	w := csv.NewWriter(&headerBuf)
+	headerCols := make([]string, 0, len(header)-len(ansIndices))
+	for i, col := range header {
+		if ansIndices[i] {
+			continue
+		}
+		headerCols = append(headerCols, strings.TrimSpace(col))
+	}
+	w.Write(headerCols)
+	w.Flush()
+	headerCSV := strings.TrimSuffix(headerBuf.String(), "\r\n")
+
+	var questions []Question
+	var skippedEmptyRows []int // CSV row numbers (1-indexed, header = row 1) of rows with empty answer value(s)
+	for i := 1; i < len(allRows); i++ {
+		row := allRows[i]
+		if probIdx >= len(row) {
+			continue
+		}
+		// Collect all answer column values (in priority order)
+		var answers []string
+		for _, ai := range ansIdxs {
+			if ai < len(row) {
+				v := strings.TrimSpace(row[ai])
+				if b, ok := ansBase[ai]; ok && isDecimalInt(v) {
+					if n, err := strconv.Atoi(v); err == nil {
+						n -= b
+						if n >= 0 && n < 26 {
+							v = string(rune('A' + n))
+						}
+					}
+				}
+				answers = append(answers, v)
+			}
+		}
+		// If all matched answer cells are empty, skip this row
+		allEmpty := true
+		for _, a := range answers {
+			if a != "" {
+				allEmpty = false
+				break
+			}
+		}
+		if allEmpty {
+			// No correct answer available: this question cannot be judged, so it is
+			// skipped (no record will ever be written for its row number). The row
+			// number becomes a hole in the results file; -count/-random targets are
+			// counted over loadable questions only, not raw CSV row count.
+			skippedEmptyRows = append(skippedEmptyRows, i+1)
+			continue
+		}
+		// Build raw row without answer columns (using CSV writer to preserve format)
+		var rowBuf strings.Builder
+		w2 := csv.NewWriter(&rowBuf)
+		rowCols := make([]string, 0, len(row)-len(ansIndices))
+		for j, cell := range row {
+			if ansIndices[j] {
+				continue
+			}
+			rowCols = append(rowCols, cell)
+		}
+		w2.Write(rowCols)
+		w2.Flush()
+		rawNoAns := strings.TrimSuffix(rowBuf.String(), "\r\n")
+
+		q := Question{
+			RowNumber: i + 1,
+			Raw:       row,
+			Problem:   strings.TrimSpace(row[probIdx]),
+			Answers:   answers,
+			RawNoAns:  rawNoAns,
+			HeaderCSV: headerCSV,
+		}
+		// Parse options column (MMLU style)
+		if optIdx >= 0 && optIdx < len(row) {
+			opts := parseOptions(strings.TrimSpace(row[optIdx]))
+			if len(opts) > 0 {
+				q.Options = opts
+			}
+		}
+		questions = append(questions, q)
+	}
+	if len(skippedEmptyRows) > 0 {
+		if len(skippedEmptyRows) <= 20 {
+			fmt.Fprintf(os.Stderr, "Warning: skipped %d row(s) with empty answer value(s), cannot be judged; CSV rows (holes in results file): %v\n", len(skippedEmptyRows), skippedEmptyRows)
+		} else {
+			fmt.Fprintf(os.Stderr, "Warning: skipped %d row(s) with empty answer value(s), cannot be judged; first 20 CSV rows: %v ...\n", len(skippedEmptyRows), skippedEmptyRows[:20])
+		}
+	}
+	return questions, nil
+}
+
+func findColumns(header []string, dc *DatasetConfig) (pi, ai, oi int) {
+	pi, ai, oi = -1, -1, -1
+	for i, col := range header {
+		lower := strings.ToLower(strings.TrimSpace(col))
+		// Problem column
+		for _, pc := range dc.ProblemColumns {
+			if lower == strings.ToLower(pc) {
+				if pi < 0 {
+					pi = i
+				}
+				break
+			}
+		}
+		// Answer column
+		for _, ac := range dc.AnswerColumns {
+			if lower == strings.ToLower(ac) {
+				if ai < 0 {
+					ai = i
+				}
+				break
+			}
+		}
+		// Option column
+		for _, oc := range dc.OptionColumns {
+			if lower == strings.ToLower(oc) {
+				if oi < 0 {
+					oi = i
+				}
+				break
+			}
+		}
+	}
+	// Default fallback
+	if pi < 0 {
+		pi = 0
+	}
+	if ai < 0 {
+		ai = 1
+	}
+	return pi, ai, oi
+}
+
+// --- Dataset type detection ---
+
+func normalizeType(raw string) string {
+	lower := strings.ToLower(raw)
+	switch lower {
+	case "mmlu", "choice":
+		return "choice"
+	case "aime", "math":
+		return "math"
+	default:
+		return lower // return as-is, validated later against config
+	}
+}
+
+func detectDatasetType(path string) string {
+	lower := strings.ToLower(path)
+	// Match against filename_pattern in config
+	for name, dc := range globalConfig.Datasets {
+		if dc.FilenamePattern == "" {
+			continue // empty pattern is fallback, not actively matched
+		}
+		patterns := strings.Split(dc.FilenamePattern, "|")
+		for _, p := range patterns {
+			if strings.Contains(lower, strings.TrimSpace(p)) {
+				return name
+			}
+		}
+	}
+	// Fallback: return first type with empty filename_pattern
+	for name, dc := range globalConfig.Datasets {
+		if dc.FilenamePattern == "" {
+			return name
+		}
+	}
+	// No match and no fallback configured — caller must specify -t explicitly.
+	return ""
+}
+
+// parseOptions parses MMLU-style options string, e.g. "['opt1', 'opt2', 'opt3']"
+// returns ["A) opt1", "B) opt2", "C) opt3"]
+func parseOptions(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if len(raw) < 2 {
+		return nil
+	}
+	// Use regex to match all content inside '...' to handle Python-style lists
+	re := regexp.MustCompile(`'([^']*)'`)
+	matches := re.FindAllStringSubmatch(raw, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	var opts []string
+	for _, m := range matches {
+		opts = append(opts, m[1])
+	}
+	return opts
+}
+
+// sanitizeFilename extracts basename from path and removes common extensions (.csv/.txt/.json), then sanitizes
+func sanitizeFilename(path string) string {
+	base := path
+	// Strip directory prefix, keep only filename
+	if idx := strings.LastIndex(base, "/"); idx >= 0 {
+		base = base[idx+1:]
+	}
+	// Remove common extensions
+	for _, ext := range []string{".csv", ".txt", ".json"} {
+		if strings.HasSuffix(strings.ToLower(base), ext) {
+			base = base[:len(base)-len(ext)]
+			break
+		}
+	}
+	return sanitizeModelName(base)
+}
+
+// sanitizeModelName converts model name to a valid filename part (replacing / . : etc.)
+func sanitizeModelName(name string) string {
+	if name == "" {
+		return "default"
+	}
+	re := regexp.MustCompile(`[^a-zA-Z0-9_-]`)
+	return re.ReplaceAllString(name, "_")
+}
+
+// --- Offset parsing ---
+// Supports: "0" → [0], "50,51,53" → [50,51,53], "127-133" → [127..133], "50,127-133,33" → combined
+func parseOffset(raw string) []int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return []int{0}
+	}
+	// If no comma and no hyphen, treat as single value
+	parts := strings.Split(raw, ",")
+	var result []int
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if strings.Contains(part, "-") && !strings.HasPrefix(part, "-") {
+			// Range: 127-133 (a leading '-' means a negative single value, handled below)
+			bounds := strings.SplitN(part, "-", 2)
+			if len(bounds) != 2 || bounds[0] == "" {
+				fmt.Fprintf(os.Stderr, "Warning: ignoring invalid -offset part %q\n", part)
+				continue
+			}
+			start, err1 := strconv.Atoi(strings.TrimSpace(bounds[0]))
+			end, err2 := strconv.Atoi(strings.TrimSpace(bounds[1]))
+			if err1 != nil || err2 != nil {
+				fmt.Fprintf(os.Stderr, "Warning: ignoring invalid -offset range %q\n", part)
+				continue
+			}
+			if start > end {
+				fmt.Fprintf(os.Stderr, "Warning: reversed -offset range %q (start %d > end %d), ignored\n", part, start, end)
+				continue
+			}
+			for i := start; i <= end; i++ {
+				result = append(result, i)
+			}
+		} else {
+			// Single value (a leading '-' means a negative value, not a range)
+			v, err := strconv.Atoi(part)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: ignoring invalid -offset value %q\n", part)
+				continue
+			}
+			if v < 1 {
+				fmt.Fprintf(os.Stderr, "error: -offset value %d is not allowed (offsets are 1-indexed CSV row numbers, minimum is 1)\n", v)
+				os.Exit(1)
+			}
+			result = append(result, v)
+		}
+	}
+	if len(result) == 0 {
+		return []int{0}
+	}
+	return result
+}
+
+// --- Question selection strategy ---
+
+// min returns the smaller of two ints (helper for warning output)
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// selectQuestions returns the question slice indices to process, plus the list of
+// result-file question_ids that have no matching question in the current CSV.
+// offsetIndices are CSV row numbers (1-indexed, header = row 1), consistent with
+// RowNumber/question_id. They are mapped to slice indices via qIdxByID.
+func selectQuestions(questions []Question, qIdxByID map[int]int, offsetRows []int, count, randomN int, successRecords map[int]*ResultRecord, rawOffset string) ([]int, []int) {
+	n := len(questions)
+
+	// Build set of already-successful question slice indices (question_id -> slice index).
+	// Records whose question_id does not exist in the CSV (e.g. blank rows shifted IDs
+	// in an older results file) are NOT counted as completed; they are returned so the
+	// caller can warn about them.
+	successIdxSet := make(map[int]bool) // question slice indices that are already successful
+	var unknownQIDs []int
+	for qid := range successRecords {
+		if idx, ok := qIdxByID[qid]; ok {
+			successIdxSet[idx] = true
+		} else {
+			unknownQIDs = append(unknownQIDs, qid)
+		}
+	}
+	sort.Slice(unknownQIDs, func(i, j int) bool { return unknownQIDs[i] < unknownQIDs[j] })
+	successCount := len(successIdxSet)
+
+	// Convert CSV row numbers (offsetRows) to sorted slice indices.
+	// Rows that don't map to a loaded question (e.g. empty-answer rows) are skipped.
+	rowToSlice := func(rows []int) []int {
+		seen := make(map[int]bool)
+		var idxs []int
+		for _, row := range rows {
+			if si, ok := qIdxByID[row]; ok && !seen[si] {
+				seen[si] = true
+				idxs = append(idxs, si)
+			}
+		}
+		sort.Slice(idxs, func(i, j int) bool { return idxs[i] < idxs[j] })
+		return idxs
+	}
+
+	// Determine if this is an "explicit index list" or "single offset value"
+	isExplicitList := len(offsetRows) > 1 || strings.Contains(rawOffset, ",") || strings.Contains(rawOffset, "-")
+
+	if isExplicitList {
+		// Explicit question mode: complete all offset-specified CSV rows, filtering already successful ones
+		sliceIdxs := rowToSlice(offsetRows)
+		var valid []int
+		for _, idx := range sliceIdxs {
+			if !successIdxSet[idx] {
+				valid = append(valid, idx)
+			}
+		}
+		return valid, unknownQIDs
+	}
+
+	// Single offset mode (fill mode); negative values are already clamped in parseOffset.
+	// Convert the single CSV row number to a slice index; if it doesn't exist, start from 0.
+	offsetRow := offsetRows[0]
+	startIdx := 0
+	if si, ok := qIdxByID[offsetRow]; ok {
+		startIdx = si
+	}
+	if startIdx >= n {
+		return nil, unknownQIDs
+	}
+
+	// Random: randomly pick (N - successCount) questions from unsuccessful pool
+	if randomN > 0 {
+		remaining := randomN - successCount
+		if remaining <= 0 {
+			fmt.Printf("Already have %d success records, target %d reached, nothing to do\n", successCount, randomN)
+			return nil, unknownQIDs
+		}
+		// Collect unsuccessful indices
+		var available []int
+		for i := 0; i < n; i++ {
+			if !successIdxSet[i] {
+				available = append(available, i)
+			}
+		}
+		if len(available) == 0 {
+			fmt.Println("All questions completed")
+			return nil, unknownQIDs
+		}
+		numPick := remaining
+		if numPick > len(available) {
+			numPick = len(available)
+		}
+		perm := rand.Perm(len(available))
+		indices := make([]int, numPick)
+		for i := 0; i < numPick; i++ {
+			indices[i] = available[perm[i]]
+		}
+		fmt.Printf("Already have %d success records, randomly picking %d this run (target %d)\n", successCount, numPick, randomN)
+		return indices, unknownQIDs
+	}
+
+	// Count: sequentially take (count - successCount) questions from startIdx, skipping successful ones
+	var needed int
+	if count <= 0 {
+		needed = n // all
+	} else {
+		needed = count - successCount
+		if needed <= 0 {
+			fmt.Printf("Already have %d success records, target %d reached, nothing to do\n", successCount, count)
+			return nil, unknownQIDs
+		}
+	}
+
+	// Traverse sequentially from startIdx, collecting unsuccessful questions.
+	// Use a seen set to guarantee no duplicates (the two ranges [startIdx,end) and
+	// [0,startIdx) do not overlap, but the set makes this explicit and safe).
+	var indices []int
+	seen := make(map[int]bool)
+	end := startIdx + count
+	if count <= 0 || end > n {
+		end = n
+	}
+	for i := startIdx; i < end && len(indices) < needed; i++ {
+		if !successIdxSet[i] && !seen[i] {
+			indices = append(indices, i)
+			seen[i] = true
+		}
+	}
+	// If not enough in count mode (e.g. too many successful ones in range), fill from before startIdx
+	if count > 0 && len(indices) < needed {
+		for i := 0; i < startIdx && len(indices) < needed; i++ {
+			if !successIdxSet[i] && !seen[i] {
+				indices = append(indices, i)
+				seen[i] = true
+			}
+		}
+	}
+	return indices, unknownQIDs
+}
+
+// envOr returns the value of environment variable name, or def if unset/empty.
+func envOr(name, def string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return def
+}
+
+// --- API call ---
+
+func callAPI(client *http.Client, baseURL, apiKey, model, prompt string, temperature *float64, maxTokens int, debugLevel int) (string, error) {
+	reqBody := APIRequest{
+		Model: model,
+		Messages: []APIMessage{
+			{Role: "user", Content: prompt},
+		},
+		MaxTokens: maxTokens,
+	}
+	// Only set temperature if explicitly provided (not nil)
+	if temperature != nil {
+		reqBody.Temperature = temperature
+	}
+
+	payload, err := json.Marshal(reqBody)
+	if err != nil {
+		return "", fmt.Errorf("failed to serialize request: %v", err)
+	}
+
+	url := baseURL
+	if !strings.HasSuffix(url, "/chat/completions") {
+		url = strings.TrimSuffix(url, "/") + "/chat/completions"
+	}
+
+	req, err := http.NewRequest("POST", url, bytes.NewReader(payload))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+
+	// Debug: print request JSON
+	if debugLevel >= 1 {
+		var prettyReq bytes.Buffer
+		json.Indent(&prettyReq, payload, "", "  ")
+		fmt.Printf("\n  >>> API REQUEST:\n%s\n", prettyReq.String())
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("HTTP request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	// Read full response body
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", fmt.Errorf("failed to read response: %v", err)
+	}
+
+	// Debug: print response JSON
+	if debugLevel >= 1 {
+		var prettyResp bytes.Buffer
+		if err := json.Indent(&prettyResp, respBody, "", "  "); err == nil {
+			fmt.Printf("\n  <<< API RESPONSE:\n%s\n", prettyResp.String())
+		} else {
+			fmt.Printf("\n  <<< API RESPONSE (raw):\n%s\n", string(respBody))
+		}
+	}
+
+	if resp.StatusCode != 200 {
+		return "", fmt.Errorf("API error HTTP %d: %s", resp.StatusCode, string(respBody))
+	}
+
+	var result struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(respBody, &result); err != nil {
+		return "", fmt.Errorf("failed to parse response: %v", err)
+	}
+	if len(result.Choices) == 0 {
+		return "", fmt.Errorf("API returned empty response")
+	}
+	return result.Choices[0].Message.Content, nil
+}
+
+// --- Answer extraction and comparison ---
+
+func extractAnswer(modelOutput string, re *regexp.Regexp) string {
+	if re == nil {
+		return ""
+	}
+	all := re.FindAllStringSubmatch(modelOutput, -1)
+	if len(all) > 0 {
+		raw := all[len(all)-1][1]
+		// For greedy captures that may include trailing explanation text after the
+		// answer (e.g. fillin type regex capturing to EOF), truncate at the first
+		// blank line so only the answer block is kept.
+		if idx := strings.Index(raw, "\n\n"); idx >= 0 {
+			raw = raw[:idx]
+		}
+		return strings.TrimSpace(raw)
+	}
+	return ""
+}
+
+func compareAnswer(extracted, correct, compareMode string) bool {
+	extracted = strings.TrimSpace(extracted)
+	correct = strings.TrimSpace(correct)
+
+	switch compareMode {
+	case "case_insensitive":
+		return strings.EqualFold(extracted, correct)
+	case "normalized":
+		// Try exact match first
+		if extracted == correct {
+			return true
+		}
+		// Normalize: remove ALL whitespace (space/tab/newline/...) and unify quotes.
+		// Removing all whitespace (not just spaces) matters for multi-line answers
+		// such as Python literals that the model may format across several lines.
+		normExtracted := removeWhitespace(extracted)
+		normCorrect := removeWhitespace(correct)
+		if normExtracted == normCorrect {
+			return true
+		}
+		normExtracted = strings.ReplaceAll(normExtracted, "'", `"`)
+		normCorrect = strings.ReplaceAll(normCorrect, "'", `"`)
+		return normExtracted == normCorrect
+	default: // "exact"
+		return extracted == correct
+	}
+}
+
+// removeWhitespace strips every unicode whitespace character (spaces, tabs, newlines...).
+func removeWhitespace(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if !unicode.IsSpace(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// --- Result file I/O ---
+
+// appendResult appends a single result to file
+func appendResult(path string, record ResultRecord) {
+	// Build the full entry (separator line + formatted JSON) in memory first,
+	// then write it with a single Write call so a crash cannot leave a partially
+	// written separator/JSON pair behind.
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "\n--- Record question_id=%d ---\n", record.QuestionID)
+	enc := json.NewEncoder(&buf)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(record); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to encode result: %v\n", err)
+		return
+	}
+
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to write results file: %v\n", err)
+		return
+	}
+	defer f.Close()
+
+	if _, err := f.Write(buf.Bytes()); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to write results file: %v\n", err)
+	}
+}
+
+// writeAllResults writes all success records sorted by question_id to file (overwrite)
+func writeAllResults(path string, records map[int]*ResultRecord) {
+	if len(records) == 0 {
+		return
+	}
+	// Sort by question_id
+	qids := make([]int, 0, len(records))
+	for qid := range records {
+		qids = append(qids, qid)
+	}
+	sort.Slice(qids, func(i, j int) bool { return qids[i] < qids[j] })
+
+	f, err := os.Create(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to write results file: %v\n", err)
+		return
+	}
+	defer f.Close()
+
+	w := bufio.NewWriterSize(f, 256*1024)
+	for _, qid := range qids {
+		rec := records[qid]
+		fmt.Fprintf(w, "\n--- Record question_id=%d ---\n", qid)
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		enc.Encode(rec)
+	}
+	if err := w.Flush(); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to write results file: %v\n", err)
+	}
+}
+
+// Simple JSON record scanner (skips separator lines, reads formatted JSON objects)
+type jsonScanner struct {
+	buf     []byte
+	hasNext bool
+	scanner *lineScanner
+}
+
+func newJSONScanner(f *os.File) *jsonScanner {
+	return &jsonScanner{scanner: newLineScanner(f)}
+}
+
+type lineScanner struct {
+	br  *bufio.Reader
+	err error
+}
+
+func newLineScanner(f *os.File) *lineScanner {
+	return &lineScanner{br: bufio.NewReaderSize(f, 256*1024)}
+}
+
+// NextLine returns one line without the trailing newline.
+// At EOF it sets err and returns "" (a final partial line without newline is still returned first).
+func (ls *lineScanner) NextLine() string {
+	line, rerr := ls.br.ReadString('\n')
+	if rerr != nil && rerr != io.EOF {
+		ls.err = rerr
+		return ""
+	}
+	if line == "" {
+		ls.err = io.EOF
+		return ""
+	}
+	return strings.TrimSuffix(line, "\n")
+}
+
+func (js *jsonScanner) Next() bool {
+	// Skip separator lines, accumulate JSON content until closing '}'
+	js.buf = js.buf[:0]
+	for {
+		line := js.scanner.NextLine()
+		if js.scanner.err != nil {
+			js.hasNext = false
+			return false
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "---") {
+			continue
+		}
+		js.buf = append(js.buf, []byte(line+"\n")...)
+		if strings.HasSuffix(trimmed, "}") {
+			js.hasNext = true
+			return true
+		}
+	}
+}
+
+func (js *jsonScanner) Record() []byte {
+	return js.buf
+}
+
+// --- Summary ---
+
+func printSummary(path string) {
+	f, err := os.Open(path)
+	if err != nil {
+		fmt.Printf("\n[No results file]\n")
+		return
+	}
+	defer f.Close()
+
+	var total, correct, wrong, unchecked int
+	var ds string
+	scanner := newJSONScanner(f)
+	for scanner.Next() {
+		var record ResultRecord
+		if err := json.Unmarshal(scanner.Record(), &record); err != nil {
+			continue
+		}
+		total++
+		ds = record.Dataset
+		if record.Correct != nil {
+			if *record.Correct {
+				correct++
+			} else {
+				wrong++
+			}
+		} else {
+			unchecked++
+		}
+	}
+
+	fmt.Printf("\n================== Summary (%s) ==================\n", ds)
+	fmt.Printf("Total:    %d\n", total)
+	fmt.Printf("Correct:  %d\n", correct)
+	fmt.Printf("Wrong:    %d\n", wrong)
+	fmt.Printf("Unchecked: %d (extraction failed; not judged, but still in the total below)\n", unchecked)
+	if total > 0 {
+		rate := float64(correct) / float64(total) * 100
+		fmt.Printf("Accuracy: %.1f%% (= correct / total; wrong and unchecked both lower it)\n", rate)
+	}
+	fmt.Printf("Results file: %s\n", path)
+	fmt.Println("==============================================")
+}

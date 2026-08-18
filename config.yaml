@@ -1,0 +1,123 @@
+# CSV Bench Dataset Type Configuration
+# Each type defines: column name rules, prompt templates, answer extraction regex, and comparison mode.
+
+datasets:
+  math:
+    # Filename pattern (used for auto-detection, substring match; leave empty to use as fallback default)
+    filename_pattern: "aime"
+    # Problem column candidates (matched top-to-bottom by priority)
+    problem_columns:
+      - "problem"
+      - "question"
+      - "query"
+      - "prompt"
+      - "text"
+    # Answer column candidates
+    answer_columns:
+      - "answer"
+      - "correct answer"
+      - "solution"
+      - "ans"
+      - "answer_index"
+
+    # Prompt template: two %s placeholders are replaced by: CSV headers (without answer columns), CSV data row (without answer columns)
+    prompt: |
+      You are given data from a CSV file. Each row represents one question.
+      The CSV column headers (without the answer column) are:
+      %s
+
+      Here is the data for one question:
+      %s
+
+      Please solve this question. At the very end, output your final answer on a new line in EXACTLY this format:
+      >>>FINAL_ANSWER<<<: <your_answer>
+
+      For math problems, <your_answer> is just the number (e.g. >>>FINAL_ANSWER<<<: 42).
+      Do NOT put any explanation after >>>FINAL_ANSWER<<<:
+    # Answer extraction regex: matches the capture group following >>>FINAL_ANSWER<<<: in the model output
+    extract_regex: ">>>FINAL_ANSWER<<<:\\s*(-?\\d+\\.?\\d*)"
+    # Comparison mode: exact / normalized / case_insensitive
+    compare_mode: "exact"
+
+  choice:
+    filename_pattern: "mmlu|gpqa"
+    problem_columns:
+      - "problem"
+      - "question"
+      - "query"
+      - "prompt"
+      - "text"
+    answer_columns:
+      - "answer_letter"
+      - "answer_index"
+      - "answer"
+      - "correct answer"
+      - "solution"
+      - "ans"
+    option_columns:
+      - "options"
+      - "choices"
+      - "alternatives"
+
+    # Prompt when options columns exist (third %s is the generated label range, e.g., "A through D")
+    prompt: |
+      You are given data from a CSV file. Each row represents one multiple choice question.
+      The CSV column headers (without the answer column) are:
+      %s
+
+      Here is the data for one question:
+      %s
+
+      This is a multiple choice question. The options are labeled in the order they appear: the first option is A, the second is B, and so on, up to %s.
+      The correct answer is one of these labels.
+
+      At the very end, output your final answer on a new line in EXACTLY this format:
+      >>>FINAL_ANSWER<<<: X
+
+      where X is a single letter. Do NOT put any explanation after >>>FINAL_ANSWER<<<:
+
+    # Extraction regex for choice type (single letter A-Z)
+    extract_regex: ">>>FINAL_ANSWER<<<:\\s*([A-Z])"
+    compare_mode: "case_insensitive"
+
+  fillin:
+    filename_pattern: "cruxeval"
+    problem_columns:
+      - "code"
+      - "problem"
+      - "question"
+      - "query"
+      - "prompt"
+      - "text"
+    answer_columns:
+      - "output"
+      - "result"
+      - "answer"
+      - "correct answer"
+      - "solution"
+      - "ans"
+    option_columns: []
+    prompt: |
+      You are given a Python function and its input arguments. Your task is to reason about what the function returns when called with those arguments.
+
+      The CSV column headers (without the answer column) are:
+      %s
+
+      Here is the data for one question:
+      %s
+
+      Analyze the code carefully and determine the return value.
+      At the very end, output your final answer on a new line in EXACTLY this format:
+      >>>FINAL_ANSWER<<<: <your_answer>
+
+      <your_answer> should be the exact Python literal representation of the return value (e.g. >>>FINAL_ANSWER<<<: [(4, 1), (2, 3)] or >>>FINAL_ANSWER<<<: 'hello').
+      Do NOT put any explanation after >>>FINAL_ANSWER<<<:
+    # Multi-line capture: extracts everything from the marker to the end of output.
+    # Since Go RE2 does not support lookahead, it cannot stop precisely at a blank line;
+    # any trailing explanation text might be captured. The 'normalized' comparison mode
+    # is used to absorb formatting differences. In extreme cases, use -rejudge or manual check.
+    # 'normalized' removes all whitespace (including newlines) and unifies quotes,
+    # allowing multi-line Python literals to match correctly.
+    extract_regex: ">>>FINAL_ANSWER<<<:[^\\S\\n]*([\\s\\S]*)"
+    # normalized: removes all whitespace (including newlines) and unifies quotes before comparison
+    compare_mode: "normalized"

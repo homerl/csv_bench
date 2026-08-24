@@ -219,7 +219,7 @@ Field descriptions:
 | `model` / `base_url` | Model name and API base URL used (validated on `-append` resume) |
 | `temperature` | Temperature used (omitted if not set; warning only on resume mismatch) |
 | `max_tokens` | Max tokens used (warning only on resume mismatch) |
-| `model_answer` | Full model response (empty if all API retries failed) |
+| `model_answer` | Full model response (empty if all API retries failed). If the provider returns a reasoning/thinking trace (`reasoning_content` / `reasoning` / `thinking`), it is prepended to `content` so the answer marker can be extracted from reasoning too |
 | `extracted_answer` | Answer extracted by regex |
 | `correct` | Judgment result (true/false, null if unextractable) |
 | `retry_count` | Retry count (0 = succeeded on first try; 3 = all attempts failed) |

@@ -1226,7 +1226,10 @@ func callAPI(client *http.Client, baseURL, apiKey, model, prompt string, tempera
 	var result struct {
 		Choices []struct {
 			Message struct {
-				Content string `json:"content"`
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"` // DeepSeek-style providers
+				Reasoning        string `json:"reasoning"`         // OpenRouter-style providers
+				Thinking         string `json:"thinking"`          // Anthropic-style proxies
 			} `json:"message"`
 		} `json:"choices"`
 	}
@@ -1236,7 +1239,23 @@ func callAPI(client *http.Client, baseURL, apiKey, model, prompt string, tempera
 	if len(result.Choices) == 0 {
 		return "", fmt.Errorf("API returned empty response")
 	}
-	return result.Choices[0].Message.Content, nil
+	msg := result.Choices[0].Message
+	// Include the model's reasoning/thinking trace if the provider returns one.
+	// Some models emit the final answer marker inside reasoning instead of
+	// content; without this, extraction would miss it. Reasoning is placed
+	// before content so the "take the last match" extraction still prefers a
+	// marker in content when both contain one.
+	reasoning := strings.TrimSpace(msg.ReasoningContent)
+	if reasoning == "" {
+		reasoning = strings.TrimSpace(msg.Reasoning)
+	}
+	if reasoning == "" {
+		reasoning = strings.TrimSpace(msg.Thinking)
+	}
+	if reasoning != "" {
+		return reasoning + "\n" + msg.Content, nil
+	}
+	return msg.Content, nil
 }
 
 // --- Answer extraction and comparison ---

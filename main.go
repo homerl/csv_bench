@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"crypto/tls"
 	"encoding/csv"
 	"encoding/json"
 	"flag"
@@ -11,11 +13,14 @@ import (
 	"math/rand"
 	"net/http"
 	"os"
-	"sort"
+	"os/signal"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -84,32 +89,54 @@ type Question struct {
 }
 
 type ResultRecord struct {
-	Dataset     string   `json:"dataset"`
-	QuestionID  int      `json:"question_id"`
-	Problem     string   `json:"problem"`
-	CorrectAns  string   `json:"correct_answer"`
-	Model       string   `json:"model"`
-	Temperature *float64 `json:"temperature,omitempty"`
-	MaxTokens   int      `json:"max_tokens,omitempty"`
-	BaseURL     string   `json:"base_url"`
-	ModelAns    string   `json:"model_answer"`
-	Extracted   string   `json:"extracted_answer"`
-	Correct     *bool    `json:"correct,omitempty"` // nil means not judged, needs manual check
-	RetryCount  int      `json:"retry_count"`
-	Error       string   `json:"error,omitempty"`
-	Timestamp   string   `json:"timestamp"`
+	Dataset          string   `json:"dataset"`
+	QuestionID       int      `json:"question_id"`
+	Problem          string   `json:"problem"`
+	CorrectAns       string   `json:"correct_answer"`
+	Model            string   `json:"model"`
+	Temperature      *float64 `json:"temperature,omitempty"`
+	MaxTokens        int      `json:"max_tokens,omitempty"`
+	BaseURL          string   `json:"base_url"`
+	ModelAns         string   `json:"model_answer"`
+	Extracted        string   `json:"extracted_answer"`
+	Correct          *bool    `json:"correct,omitempty"` // nil means not judged, needs manual check
+	RetryCount       int      `json:"retry_count"`
+	Error            string   `json:"error,omitempty"`
+	PromptTokens     int      `json:"prompt_tokens,omitempty"`
+	CompletionTokens int      `json:"completion_tokens,omitempty"`
+	TTFTMs           float64  `json:"ttft_ms,omitempty"`
+	LatencyMs        float64  `json:"latency_ms,omitempty"`
+	PrefillTPS       float64  `json:"prefill_tps,omitempty"`
+	DecodeTPS        float64  `json:"decode_tps,omitempty"`
+	Timestamp        string   `json:"timestamp"`
+}
+
+type StreamOptions struct {
+	IncludeUsage bool `json:"include_usage"`
 }
 
 type APIRequest struct {
-	Model       string       `json:"model"`
-	Messages    []APIMessage `json:"messages"`
-	Temperature *float64     `json:"temperature,omitempty"`
-	MaxTokens   int          `json:"max_tokens,omitempty"`
+	Model         string         `json:"model"`
+	Messages      []APIMessage   `json:"messages"`
+	Temperature   *float64       `json:"temperature,omitempty"`
+	MaxTokens     int            `json:"max_tokens,omitempty"`
+	Stream        bool           `json:"stream,omitempty"`
+	StreamOptions *StreamOptions `json:"stream_options,omitempty"`
 }
 
 type APIMessage struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
+}
+
+type APICallResult struct {
+	Content          string
+	PromptTokens     int
+	CompletionTokens int
+	TTFTMs           float64
+	LatencyMs        float64
+	PrefillTPS       float64
+	DecodeTPS        float64
 }
 
 func main() {
@@ -129,6 +156,10 @@ func main() {
 	dsType := flag.String("t", "", "Test type: aime/math mmlu/choice fillin(FillInEval), leave empty for auto-detect")
 	debugLevel := flag.Int("d", 0, "Debug level: 0=off, 1=print API request/response JSON")
 	timeout := flag.Int("timeout", 0, "API timeout in seconds (0=no limit, default 0)")
+	concurrency := flag.Int("c", 1, "Concurrency (number of parallel workers, default 1)")
+	flushInterval := flag.Int("flush-interval", 60, "Flush buffered results to disk every N seconds (0=flush immediately after each question, default 60)")
+	stream := flag.Bool("stream", false, "Use SSE streaming to measure TTFT, prefill tok/s, and decode tok/s")
+	insecure := flag.Bool("insecure", false, "Skip TLS certificate verification (for self-signed HTTPS endpoints)")
 	outFlag := flag.String("o", "", "Output results file path (directory and/or name). If a directory is given (ends with / or exists as a dir), the default filename is used inside it; if a full path is given, it is used as-is. Default: <dataset>_<model>_<timestamp>.txt in current directory")
 	configFile := flag.String("config", "config.yaml", "Config file path (alias: -f)")
 	shortConfig := flag.String("f", "", "Config file path (short for -config, overrides -config if both set)")
@@ -207,6 +238,10 @@ func main() {
 		fmt.Println("  -t          Test type: aime/math mmlu/choice fillin(FillInEval), leave empty for auto-detect")
 		fmt.Println("  -d N        Debug level: 0=off, 1=print API request/response JSON")
 		fmt.Println("  -timeout    API timeout in seconds (0=no limit, default 0)")
+		fmt.Println("  -c N        Concurrency (parallel workers, default 1)")
+		fmt.Println("  -flush-interval N  Batch flush results every N seconds (0=immediate, default 60)")
+		fmt.Println("  -stream     Use SSE streaming to measure TTFT, prefill tok/s, and decode tok/s")
+		fmt.Println("  -insecure   Skip TLS certificate verification (for self-signed HTTPS)")
 		fmt.Println("")
 		fmt.Println("Output:")
 		fmt.Println("  Results file: <dataset>_<model>_<timestamp>.txt by default")
@@ -384,118 +419,251 @@ func main() {
 			fmt.Printf("Skipping %d already-done questions (CSV rows: %v)\n", len(skippedQIDs), skippedQIDs)
 		}
 	}
-	fmt.Printf("Will process %d questions\n", len(indices))
+	if *concurrency < 1 {
+		*concurrency = 1
+	}
+	if *concurrency > len(indices) {
+		*concurrency = len(indices)
+	}
+	fmt.Printf("Will process %d questions (concurrency=%d, stream=%v, flush-interval=%ds)\n", len(indices), *concurrency, *stream, *flushInterval)
 
-	// Process questions one by one
-	client := makeHTTPClient(*timeout)
+	// Process questions using a worker pool + single collector goroutine
+	client := makeHTTPClient(*timeout, *concurrency, *insecure)
 	dc := cfg.Datasets[dsTypeStr]
 	re := compiledRegex[dsTypeStr]
 
-	// Collect all results (success records + new test results)
-	for i, idx := range indices {
-		q := questions[idx]
-		questionID := q.RowNumber // real CSV row number (header = row 1)
+	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
 
-		fmt.Printf("\n========== Question %d/%d (CSV row %d) ==========\n", i+1, len(indices), questionID)
-		fmt.Printf("Problem: %.200s...\n", q.Problem)
+	runStart := time.Now()
+	jobsCh := make(chan int, len(indices))
+	for _, idx := range indices {
+		jobsCh <- idx
+	}
+	close(jobsCh)
 
-		correctAnsStr := strings.Join(q.Answers, "; ")
+	resultsCh := make(chan ResultRecord, *concurrency*2)
 
-		record := ResultRecord{
-			Dataset:     *dataset,
-			QuestionID:  questionID,
-			Problem:     q.Problem,
-			CorrectAns:  correctAnsStr,
-			Model:       *model,
-			Temperature: tempPtr,
-			MaxTokens:   *maxTokens,
-			BaseURL:     *baseURL,
-			Timestamp:   time.Now().Format(time.RFC3339),
-		}
+	var wg sync.WaitGroup
+	for w := 0; w < *concurrency; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobsCh {
+				if ctx.Err() != nil {
+					return
+				}
+				q := questions[idx]
+				questionID := q.RowNumber // real CSV row number (header = row 1)
+				correctAnsStr := strings.Join(q.Answers, "; ")
 
-		// API call (with retry)
-		modelAns := ""
-		lastErr := ""
-		for retry := 0; retry < 3; retry++ {
-			if retry > 0 {
-				fmt.Printf("  Retry %d/3 ...\n", retry+1)
-				time.Sleep(time.Duration(retry+1) * 2 * time.Second)
-			}
-			// Build prompt from config template
-			prompt := buildPrompt(dc, dsTypeStr, q)
-			resp, err := callAPI(client, *baseURL, *apiKey, *model, prompt, tempPtr, *maxTokens, *debugLevel)
-			if err != nil {
-				lastErr = err.Error()
-				continue
-			}
-			if strings.TrimSpace(resp) == "" {
-				lastErr = "API returned empty content"
-				continue
-			}
-			modelAns = resp
-			record.RetryCount = retry
-			break
-		}
-		if modelAns == "" {
-			record.RetryCount = 3
-			record.Error = lastErr
-		}
+				record := ResultRecord{
+					Dataset:    *dataset,
+					QuestionID: questionID,
+					Problem:    q.Problem,
+					CorrectAns: correctAnsStr,
+					Model:      *model,
+					Temperature: tempPtr,
+					MaxTokens:  *maxTokens,
+					BaseURL:    *baseURL,
+				}
 
-		record.ModelAns = modelAns
+				// API call (with retry)
+				var callRes APICallResult
+				lastErr := ""
+				for retry := 0; retry < 3; retry++ {
+					if ctx.Err() != nil {
+						return
+					}
+					if retry > 0 {
+						waitDur := time.Duration(retry+1) * 2 * time.Second
+						select {
+						case <-time.After(waitDur):
+						case <-ctx.Done():
+							return
+						}
+					}
+					prompt := buildPrompt(dc, dsTypeStr, q)
+					res, err := callAPI(ctx, client, *baseURL, *apiKey, *model, prompt, tempPtr, *maxTokens, *stream, *debugLevel)
+					if err != nil {
+						if ctx.Err() != nil {
+							return
+						}
+						lastErr = err.Error()
+						continue
+					}
+					if strings.TrimSpace(res.Content) == "" {
+						lastErr = "API returned empty content"
+						continue
+					}
+					callRes = res
+					record.RetryCount = retry
+					break
+				}
 
-		if modelAns == "" {
-			fmt.Printf("  [ERROR] API call failed after 3 retries\n")
-		} else {
-			fmt.Printf("  Model answer: %.300s...\n", modelAns)
+				record.Timestamp = time.Now().Format(time.RFC3339)
+				record.ModelAns = callRes.Content
+				record.PromptTokens = callRes.PromptTokens
+				record.CompletionTokens = callRes.CompletionTokens
+				record.TTFTMs = callRes.TTFTMs
+				record.LatencyMs = callRes.LatencyMs
+				record.PrefillTPS = callRes.PrefillTPS
+				record.DecodeTPS = callRes.DecodeTPS
 
-			// Extract answer (using configured regex)
-			extracted := extractAnswer(modelAns, re)
-			record.Extracted = extracted
-			fmt.Printf("  Extracted: %q  Expected: %q\n", extracted, correctAnsStr)
-
-			// Judge correctness: iterate all answer columns, any match counts as correct (using configured compare_mode)
-			if extracted != "" {
-				correct := false
-				for _, ans := range q.Answers {
-					if compareAnswer(extracted, ans, dc.CompareMode) {
-						correct = true
-						break
+				if callRes.Content == "" {
+					record.RetryCount = 3
+					record.Error = lastErr
+				} else {
+					extracted := extractAnswer(callRes.Content, re)
+					record.Extracted = extracted
+					if extracted != "" {
+						correct := false
+						for _, ans := range q.Answers {
+							if compareAnswer(extracted, ans, dc.CompareMode) {
+								correct = true
+								break
+							}
+						}
+						record.Correct = &correct
 					}
 				}
-				record.Correct = &correct
-				if correct {
-					fmt.Printf("  [CORRECT]\n")
-				} else {
-					fmt.Printf("  [WRONG]\n")
-				}
-			} else {
-				fmt.Printf("  [UNCHECKED - cannot extract answer, needs manual check]\n")
-				// The model did answer but the regex failed to extract; this record is
-				// still treated as completed (ModelAns non-empty). It can be recovered
-				// later with -rejudge once a better regex is configured.
-				fmt.Printf("  Note: counted as done; use -rejudge if you improve the extraction regex\n")
-			}
-		}
 
-		// Store record in map and write immediately so -append can recover from crash
-		successRecords[questionID] = &record
-		appendResult(resultsFile, record)
+				resultsCh <- record
+			}
+		}()
 	}
+
+	go func() {
+		wg.Wait()
+		close(resultsCh)
+	}()
+
+	// Collector: updates in-memory map, prints clean non-interleaved logs, and flushes on schedule
+	var pending []ResultRecord
+	var runRecords []ResultRecord
+	completed := 0
+
+	flushPending := func(reason string) {
+		if len(pending) == 0 {
+			return
+		}
+		appendResultsBatch(resultsFile, pending)
+		if *flushInterval > 0 {
+			fmt.Printf("\n[Flush] Wrote %d buffered result(s) to %s (%s)\n", len(pending), resultsFile, reason)
+		}
+		pending = pending[:0]
+	}
+
+	var ticker *time.Ticker
+	var tickCh <-chan time.Time
+	if *flushInterval > 0 {
+		ticker = time.NewTicker(time.Duration(*flushInterval) * time.Second)
+		defer ticker.Stop()
+		tickCh = ticker.C
+	}
+
+	interrupted := false
+collectLoop:
+	for {
+		select {
+		case record, ok := <-resultsCh:
+			if !ok {
+				break collectLoop
+			}
+			completed++
+			printRecordProgress(completed, len(indices), record)
+
+			recCopy := record
+			successRecords[record.QuestionID] = &recCopy
+			runRecords = append(runRecords, record)
+			pending = append(pending, record)
+
+			if *flushInterval <= 0 {
+				flushPending("immediate")
+			}
+		case <-tickCh:
+			flushPending("periodic")
+		case <-ctx.Done():
+			if !interrupted {
+				interrupted = true
+				fmt.Fprintf(os.Stderr, "\n[Signal] Interrupted — flushing buffered results and waiting for active workers to stop...\n")
+				flushPending("interrupt")
+			}
+			// Drain any remaining results already produced while workers exit
+			for record := range resultsCh {
+				completed++
+				printRecordProgress(completed, len(indices), record)
+				recCopy := record
+				successRecords[record.QuestionID] = &recCopy
+				runRecords = append(runRecords, record)
+				pending = append(pending, record)
+			}
+			break collectLoop
+		}
+	}
+
+	flushPending("final")
+	wallTime := time.Since(runStart)
 
 	// Write final complete file (overwrite with sorted results)
 	writeAllResults(resultsFile, successRecords)
 
-	// Final summary
+	// Final summary (accuracy + timing/throughput stats)
 	printSummary(resultsFile)
+	printPerfSummary(runRecords, wallTime, *concurrency, *stream)
+}
+
+func printRecordProgress(completed, total int, record ResultRecord) {
+	fmt.Printf("\n========== Completed %d/%d (CSV row %d) ==========\n", completed, total, record.QuestionID)
+	fmt.Printf("Problem: %.200s...\n", record.Problem)
+	if record.ModelAns == "" {
+		fmt.Printf("  [ERROR] API call failed after 3 retries: %s\n", record.Error)
+		return
+	}
+	// Timing & throughput line
+	latSec := record.LatencyMs / 1000.0
+	if record.TTFTMs > 0 {
+		ttftSec := record.TTFTMs / 1000.0
+		fmt.Printf("  Timing: total=%.2fs | TTFT=%.2fs | prefill=%.1f tok/s (%d tok) | decode=%.1f tok/s (%d tok)\n",
+			latSec, ttftSec, record.PrefillTPS, record.PromptTokens, record.DecodeTPS, record.CompletionTokens)
+	} else {
+		fmt.Printf("  Timing: total=%.2fs | prompt=%d tok | output=%d tok | avg_out=%.1f tok/s\n",
+			latSec, record.PromptTokens, record.CompletionTokens, record.DecodeTPS)
+	}
+	fmt.Printf("  Model answer: %.300s...\n", record.ModelAns)
+	fmt.Printf("  Extracted: %q  Expected: %q\n", record.Extracted, record.CorrectAns)
+	if record.Correct != nil {
+		if *record.Correct {
+			fmt.Printf("  [CORRECT]\n")
+		} else {
+			fmt.Printf("  [WRONG]\n")
+		}
+	} else {
+		fmt.Printf("  [UNCHECKED - cannot extract answer, needs manual check]\n")
+		fmt.Printf("  Note: counted as done; use -rejudge if you improve the extraction regex\n")
+	}
 }
 
 // --- HTTP Client factory ---
 
-func makeHTTPClient(timeoutSec int) *http.Client {
-	if timeoutSec <= 0 {
-		return &http.Client{} // no timeout
+func makeHTTPClient(timeoutSec int, concurrency int, insecure bool) *http.Client {
+	maxConns := concurrency * 2
+	if maxConns < 16 {
+		maxConns = 16
 	}
-	return &http.Client{Timeout: time.Duration(timeoutSec) * time.Second}
+	tr := &http.Transport{
+		MaxIdleConns:        maxConns,
+		MaxIdleConnsPerHost: maxConns,
+		IdleConnTimeout:     90 * time.Second,
+	}
+	if insecure {
+		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	}
+	client := &http.Client{Transport: tr}
+	if timeoutSec > 0 {
+		client.Timeout = time.Duration(timeoutSec) * time.Second
+	}
+	return client
 }
 
 // --- Rejudge: locally re-extract and re-judge records from a results file (no API call) ---
@@ -1160,7 +1328,7 @@ func envOr(name, def string) string {
 
 // --- API call ---
 
-func callAPI(client *http.Client, baseURL, apiKey, model, prompt string, temperature *float64, maxTokens int, debugLevel int) (string, error) {
+func callAPI(ctx context.Context, client *http.Client, baseURL, apiKey, model, prompt string, temperature *float64, maxTokens int, stream bool, debugLevel int) (APICallResult, error) {
 	reqBody := APIRequest{
 		Model: model,
 		Messages: []APIMessage{
@@ -1172,10 +1340,14 @@ func callAPI(client *http.Client, baseURL, apiKey, model, prompt string, tempera
 	if temperature != nil {
 		reqBody.Temperature = temperature
 	}
+	if stream {
+		reqBody.Stream = true
+		reqBody.StreamOptions = &StreamOptions{IncludeUsage: true}
+	}
 
 	payload, err := json.Marshal(reqBody)
 	if err != nil {
-		return "", fmt.Errorf("failed to serialize request: %v", err)
+		return APICallResult{}, fmt.Errorf("failed to serialize request: %v", err)
 	}
 
 	url := baseURL
@@ -1183,9 +1355,9 @@ func callAPI(client *http.Client, baseURL, apiKey, model, prompt string, tempera
 		url = strings.TrimSuffix(url, "/") + "/chat/completions"
 	}
 
-	req, err := http.NewRequest("POST", url, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(payload))
 	if err != nil {
-		return "", err
+		return APICallResult{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
@@ -1197,17 +1369,28 @@ func callAPI(client *http.Client, baseURL, apiKey, model, prompt string, tempera
 		fmt.Printf("\n  >>> API REQUEST:\n%s\n", prettyReq.String())
 	}
 
+	tStart := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("HTTP request failed: %v", err)
+		return APICallResult{}, fmt.Errorf("HTTP request failed: %v", err)
 	}
 	defer resp.Body.Close()
 
-	// Read full response body
+	if resp.StatusCode != 200 {
+		respBody, _ := io.ReadAll(resp.Body)
+		return APICallResult{}, fmt.Errorf("API error HTTP %d: %s", resp.StatusCode, string(respBody))
+	}
+
+	if stream {
+		return parseStreamResponse(resp.Body, tStart, debugLevel)
+	}
+
+	// Non-streaming: read full response body
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", fmt.Errorf("failed to read response: %v", err)
+		return APICallResult{}, fmt.Errorf("failed to read response: %v", err)
 	}
+	totalDur := time.Since(tStart)
 
 	// Debug: print response JSON
 	if debugLevel >= 1 {
@@ -1219,10 +1402,6 @@ func callAPI(client *http.Client, baseURL, apiKey, model, prompt string, tempera
 		}
 	}
 
-	if resp.StatusCode != 200 {
-		return "", fmt.Errorf("API error HTTP %d: %s", resp.StatusCode, string(respBody))
-	}
-
 	var result struct {
 		Choices []struct {
 			Message struct {
@@ -1232,30 +1411,151 @@ func callAPI(client *http.Client, baseURL, apiKey, model, prompt string, tempera
 				Thinking         string `json:"thinking"`          // Anthropic-style proxies
 			} `json:"message"`
 		} `json:"choices"`
+		Usage struct {
+			PromptTokens     int `json:"prompt_tokens"`
+			CompletionTokens int `json:"completion_tokens"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		return "", fmt.Errorf("failed to parse response: %v", err)
+		return APICallResult{}, fmt.Errorf("failed to parse response: %v", err)
 	}
 	if len(result.Choices) == 0 {
-		return "", fmt.Errorf("API returned empty response")
+		return APICallResult{}, fmt.Errorf("API returned empty response")
 	}
 	msg := result.Choices[0].Message
+	content := combineReasoningAndContent(msg.ReasoningContent, msg.Reasoning, msg.Thinking, msg.Content)
+
+	out := APICallResult{
+		Content:          content,
+		PromptTokens:     result.Usage.PromptTokens,
+		CompletionTokens: result.Usage.CompletionTokens,
+		LatencyMs:        float64(totalDur.Microseconds()) / 1000.0,
+	}
+	if totalDur.Seconds() > 0 && out.CompletionTokens > 0 {
+		out.DecodeTPS = float64(out.CompletionTokens) / totalDur.Seconds()
+	}
+	return out, nil
+}
+
+func parseStreamResponse(body io.Reader, tStart time.Time, debugLevel int) (APICallResult, error) {
+	br := bufio.NewReaderSize(body, 256*1024)
+	var contentBuf, reasoningBuf strings.Builder
+	var firstTokenTime time.Time
+	var promptTokens, completionTokens, tokenChunks int
+
+	for {
+		line, err := br.ReadString('\n')
+		if len(line) > 0 {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "data:") {
+				data := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
+				if data == "[DONE]" {
+					break
+				}
+				if debugLevel >= 1 {
+					fmt.Printf("  <<< SSE: %s\n", data)
+				}
+				var chunk struct {
+					Choices []struct {
+						Delta struct {
+							Content          string `json:"content"`
+							ReasoningContent string `json:"reasoning_content"`
+							Reasoning        string `json:"reasoning"`
+							Thinking         string `json:"thinking"`
+						} `json:"delta"`
+					} `json:"choices"`
+					Usage *struct {
+						PromptTokens     int `json:"prompt_tokens"`
+						CompletionTokens int `json:"completion_tokens"`
+					} `json:"usage"`
+				}
+				if uerr := json.Unmarshal([]byte(data), &chunk); uerr == nil {
+					if chunk.Usage != nil {
+						if chunk.Usage.PromptTokens > 0 {
+							promptTokens = chunk.Usage.PromptTokens
+						}
+						if chunk.Usage.CompletionTokens > 0 {
+							completionTokens = chunk.Usage.CompletionTokens
+						}
+					}
+					if len(chunk.Choices) > 0 {
+						d := chunk.Choices[0].Delta
+						rPiece := d.ReasoningContent
+						if rPiece == "" {
+							rPiece = d.Reasoning
+						}
+						if rPiece == "" {
+							rPiece = d.Thinking
+						}
+						if rPiece != "" || d.Content != "" {
+							if firstTokenTime.IsZero() {
+								firstTokenTime = time.Now()
+							}
+							tokenChunks++
+						}
+						if rPiece != "" {
+							reasoningBuf.WriteString(rPiece)
+						}
+						if d.Content != "" {
+							contentBuf.WriteString(d.Content)
+						}
+					}
+				}
+			}
+		}
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			return APICallResult{}, fmt.Errorf("failed to read stream: %v", err)
+		}
+	}
+
+	totalDur := time.Since(tStart)
+	if completionTokens == 0 && tokenChunks > 0 {
+		completionTokens = tokenChunks
+	}
+
+	content := combineReasoningAndContent(reasoningBuf.String(), "", "", contentBuf.String())
+	out := APICallResult{
+		Content:          content,
+		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
+		LatencyMs:        float64(totalDur.Microseconds()) / 1000.0,
+	}
+	if !firstTokenTime.IsZero() {
+		ttftDur := firstTokenTime.Sub(tStart)
+		out.TTFTMs = float64(ttftDur.Microseconds()) / 1000.0
+		if ttftDur.Seconds() > 0 && promptTokens > 0 {
+			out.PrefillTPS = float64(promptTokens) / ttftDur.Seconds()
+		}
+		decodeDur := totalDur - ttftDur
+		if decodeDur.Seconds() > 0 && completionTokens > 0 {
+			out.DecodeTPS = float64(completionTokens) / decodeDur.Seconds()
+		} else if totalDur.Seconds() > 0 && completionTokens > 0 {
+			out.DecodeTPS = float64(completionTokens) / totalDur.Seconds()
+		}
+	} else if totalDur.Seconds() > 0 && completionTokens > 0 {
+		out.DecodeTPS = float64(completionTokens) / totalDur.Seconds()
+	}
+	return out, nil
+}
+
+func combineReasoningAndContent(reasoningContent, reasoning, thinking, content string) string {
 	// Include the model's reasoning/thinking trace if the provider returns one.
-	// Some models emit the final answer marker inside reasoning instead of
-	// content; without this, extraction would miss it. Reasoning is placed
-	// before content so the "take the last match" extraction still prefers a
-	// marker in content when both contain one.
-	reasoning := strings.TrimSpace(msg.ReasoningContent)
-	if reasoning == "" {
-		reasoning = strings.TrimSpace(msg.Reasoning)
+	// Reasoning is placed before content so "take the last match" extraction still
+	// prefers a marker in content when both contain one.
+	r := strings.TrimSpace(reasoningContent)
+	if r == "" {
+		r = strings.TrimSpace(reasoning)
 	}
-	if reasoning == "" {
-		reasoning = strings.TrimSpace(msg.Thinking)
+	if r == "" {
+		r = strings.TrimSpace(thinking)
 	}
-	if reasoning != "" {
-		return reasoning + "\n" + msg.Content, nil
+	if r != "" {
+		return r + "\n" + content
 	}
-	return msg.Content, nil
+	return content
 }
 
 // --- Answer extraction and comparison ---
@@ -1320,18 +1620,20 @@ func removeWhitespace(s string) string {
 
 // --- Result file I/O ---
 
-// appendResult appends a single result to file
-func appendResult(path string, record ResultRecord) {
-	// Build the full entry (separator line + formatted JSON) in memory first,
-	// then write it with a single Write call so a crash cannot leave a partially
-	// written separator/JSON pair behind.
-	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "\n--- Record question_id=%d ---\n", record.QuestionID)
-	enc := json.NewEncoder(&buf)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(record); err != nil {
-		fmt.Fprintf(os.Stderr, "failed to encode result: %v\n", err)
+// appendResultsBatch appends one or more results to file in a single write
+func appendResultsBatch(path string, records []ResultRecord) {
+	if len(records) == 0 {
 		return
+	}
+	var buf bytes.Buffer
+	for _, record := range records {
+		fmt.Fprintf(&buf, "\n--- Record question_id=%d ---\n", record.QuestionID)
+		enc := json.NewEncoder(&buf)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(record); err != nil {
+			fmt.Fprintf(os.Stderr, "failed to encode result: %v\n", err)
+			continue
+		}
 	}
 
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
@@ -1480,4 +1782,85 @@ func printSummary(path string) {
 	}
 	fmt.Printf("Results file: %s\n", path)
 	fmt.Println("==============================================")
+}
+
+func printPerfSummary(records []ResultRecord, wallTime time.Duration, concurrency int, stream bool) {
+	if len(records) == 0 {
+		return
+	}
+	var okCount int
+	var totalPromptTok, totalCompTok int
+	var sumLatMs, minLatMs, maxLatMs float64
+	var ttfts []float64
+	var sumPrefillTPS, sumDecodeTPS float64
+	var prefillCount, decodeCount int
+
+	for _, r := range records {
+		if r.ModelAns == "" {
+			continue
+		}
+		okCount++
+		totalPromptTok += r.PromptTokens
+		totalCompTok += r.CompletionTokens
+		if r.LatencyMs > 0 {
+			sumLatMs += r.LatencyMs
+			if minLatMs == 0 || r.LatencyMs < minLatMs {
+				minLatMs = r.LatencyMs
+			}
+			if r.LatencyMs > maxLatMs {
+				maxLatMs = r.LatencyMs
+			}
+		}
+		if r.TTFTMs > 0 {
+			ttfts = append(ttfts, r.TTFTMs)
+		}
+		if r.PrefillTPS > 0 {
+			sumPrefillTPS += r.PrefillTPS
+			prefillCount++
+		}
+		if r.DecodeTPS > 0 {
+			sumDecodeTPS += r.DecodeTPS
+			decodeCount++
+		}
+	}
+
+	if okCount == 0 {
+		return
+	}
+
+	wallSec := wallTime.Seconds()
+	fmt.Printf("\n================== Performance (c=%d, stream=%v) ==================\n", concurrency, stream)
+	fmt.Printf("Completed:        %d/%d questions\n", okCount, len(records))
+	fmt.Printf("Total Wall Time:  %.2fs\n", wallSec)
+	fmt.Printf("Per-Question Time: avg=%.2fs | min=%.2fs | max=%.2fs\n",
+		(sumLatMs/float64(okCount))/1000.0, minLatMs/1000.0, maxLatMs/1000.0)
+	if len(ttfts) > 0 {
+		sort.Float64s(ttfts)
+		var sumTTFT float64
+		for _, v := range ttfts {
+			sumTTFT += v
+		}
+		p95Idx := int(float64(len(ttfts)-1) * 0.95)
+		fmt.Printf("TTFT (Prefill):   avg=%.2fs | p95=%.2fs | max=%.2fs\n",
+			(sumTTFT/float64(len(ttfts)))/1000.0, ttfts[p95Idx]/1000.0, ttfts[len(ttfts)-1]/1000.0)
+	}
+	if prefillCount > 0 {
+		fmt.Printf("Prefill Speed:    avg=%.1f tok/s per stream (total %d prompt tokens)\n",
+			sumPrefillTPS/float64(prefillCount), totalPromptTok)
+	} else if totalPromptTok > 0 {
+		fmt.Printf("Prompt Tokens:    %d (enable -stream to measure TTFT & prefill tok/s)\n", totalPromptTok)
+	}
+	if decodeCount > 0 {
+		label := "Decode Speed"
+		if !stream {
+			label = "Output Speed"
+		}
+		fmt.Printf("%s:     avg=%.1f tok/s per stream (total %d output tokens)\n",
+			label, sumDecodeTPS/float64(decodeCount), totalCompTok)
+	}
+	if wallSec > 0 && totalCompTok > 0 {
+		fmt.Printf("Total Throughput: %.1f output tok/s | %.1f prompt tok/s (aggregate)\n",
+			float64(totalCompTok)/wallSec, float64(totalPromptTok)/wallSec)
+	}
+	fmt.Println("==================================================================")
 }

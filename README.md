@@ -100,8 +100,17 @@ Dataset type is auto-detected by `filename_pattern` in `config.yaml`, or explici
 | `-base-url` | API base URL | `$OPENAI_BASE_URL` if set, else `https://api.openai.com/v1` |
 | `-model` | Model name | `gpt-4o` |
 | `-temp` | Temperature (empty = use model default) | (empty) |
+| `-top-p` | `top_p` sampling parameter (empty = server default) | (empty) |
+| `-top-k` | `top_k` sampling parameter (empty = server default) | (empty) |
+| `-min-p` | `min_p` sampling parameter (empty = server default) | (empty) |
+| `-reasoning-effort` | Reasoning effort level, e.g. `low` / `medium` / `high` / `none` | (empty) |
+| `-extra-body` | Extra JSON object merged into request body (e.g. `chat_template_kwargs`, `min_k`, `repetition_penalty`); explicit CLI flags take precedence | (empty) |
 | `-max-tokens` | Max output tokens (0 = server default) | `0` |
 | `-timeout` | API timeout in seconds (0 = no limit) | `0` |
+| `-c` | Concurrency (number of parallel workers) | `1` |
+| `-flush-interval` | Flush buffered results to disk every N seconds (`0` = flush immediately after each question; Ctrl+C always flushes before exit) | `60` |
+| `-stream` | Use SSE streaming (`include_usage: true`) to measure TTFT, prefill tok/s, and decode tok/s | `false` |
+| `-insecure` | Skip TLS certificate verification (for self-signed HTTPS endpoints) | `false` |
 | `-d N` | Debug level: 0=off, 1=print API request/response JSON | `0` |
 
 ### Output
@@ -182,6 +191,47 @@ Records are deduped by `question_id` (last record wins) and the file is rewritte
 
 > Note: API failures (empty `model_answer`) cannot be fixed by `-rejudge` — re-run those questions with `-append <file>` to retry them via the API.
 
+### 7. Concurrent Benchmarking with Speed & Throughput Metrics (-c, -stream, -insecure)
+
+Run multiple questions in parallel against a local vLLM/SGLang server (including self-signed HTTPS endpoints) to measure **TTFT (Prefill)**, **Prefill tok/s**, **per-stream Decode tok/s**, **per-question latency**, and **aggregate throughput** alongside accuracy:
+
+```bash
+# 8-way concurrency, SSE streaming metrics, periodic 60s batch flush, self-signed HTTPS
+./csv_bench \
+  -dataset csv/AIME_2026.csv \
+  -base-url https://127.0.0.1:8080/v1 \
+  -api-key dummy \
+  -insecure \
+  -model NemoChonk-Nano-95B-A7B-Preview-Ampere-Mixed \
+  -c 8 \
+  -stream \
+  -flush-interval 60 \
+  -count 16
+```
+
+### 8. Controlling Thinking/Reasoning Effort & Sampling Parameters
+
+Use `-reasoning-effort`, `-top-p`, `-top-k`, `-min-p`, or `-extra-body` to test different thinking levels and sampling configurations:
+
+```bash
+# Disable thinking via chat_template_kwargs (e.g. Qwen3.8 / GLM-5.3 on vLLM) + custom sampling
+./csv_bench \
+  -dataset csv/AIME_2026.csv \
+  -base-url https://127.0.0.1:8080/v1 -api-key dummy -insecure \
+  -model Qwen3.8-Flash-Next \
+  -c 8 -stream -count 16 \
+  -temp 0.6 -top-p 0.95 -top-k 20 -min-p 0.005 \
+  -extra-body '{"chat_template_kwargs":{"enable_thinking":false}}'
+
+# Specify reasoning_effort (e.g. low / medium / high)
+./csv_bench \
+  -dataset csv/AIME_2026.csv \
+  -base-url https://127.0.0.1:8080/v1 -api-key dummy -insecure \
+  -model NemoChonk-Nano-95B-A7B-Preview-Ampere-Mixed \
+  -c 8 -stream -count 16 \
+  -reasoning-effort high
+```
+
 ## Results File Format
 
 One formatted JSON per question, with separator lines for readability:
@@ -217,8 +267,12 @@ Field descriptions:
 | `problem` | Original problem text |
 | `correct_answer` | Expected answer (multiple answer columns joined by "; "; any match counts as correct) |
 | `model` / `base_url` | Model name and API base URL used (validated on `-append` resume) |
-| `temperature` | Temperature used (omitted if not set; warning only on resume mismatch) |
+| `temperature` / `top_p` / `top_k` / `min_p` | Sampling parameters used (omitted if not set) |
+| `reasoning_effort` / `extra_body` | Reasoning effort level and raw `-extra-body` JSON string used (omitted if not set) |
 | `max_tokens` | Max tokens used (warning only on resume mismatch) |
+| `prompt_tokens` / `completion_tokens` | Input and output token counts reported by API `usage` (omitted if unavailable) |
+| `ttft_ms` / `latency_ms` | Time-to-First-Token (`-stream` only) and total per-question latency in milliseconds |
+| `prefill_tps` / `decode_tps` | Per-question prefill speed (`prompt_tokens / ttft`) and decode/output speed (`completion_tokens / decode_time`) in tok/s |
 | `model_answer` | Full model response (empty if all API retries failed). If the provider returns a reasoning/thinking trace (`reasoning_content` / `reasoning` / `thinking`), it is prepended to `content` so the answer marker can be extracted from reasoning too |
 | `extracted_answer` | Answer extracted by regex |
 | `correct` | Judgment result (true/false, null if unextractable) |
@@ -226,7 +280,7 @@ Field descriptions:
 | `error` | API error message (if any) |
 | `timestamp` | Completion time |
 
-A summary is printed automatically after testing:
+A summary (accuracy + timing/throughput) is printed automatically after testing:
 
 ```
 ================== Summary (AIME_2026.csv) ==================
@@ -237,6 +291,16 @@ Unchecked: 7 (extraction failed; not judged, but still in the total below)
 Accuracy: 54.9% (= correct / total; wrong and unchecked both lower it)
 Results file: AIME_2026_gpt-4o_1723456789.txt
 ==============================================
+
+================== Performance (c=8, stream=true) ==================
+Completed:        16/16 questions
+Total Wall Time:  42.15s
+Per-Question Time: avg=18.42s | min=9.31s | max=28.60s
+TTFT (Prefill):   avg=0.85s | p95=1.42s | max=1.55s
+Prefill Speed:    avg=1420.5 tok/s per stream (total 19312 prompt tokens)
+Decode Speed:     avg=84.3 tok/s per stream (total 23696 output tokens)
+Total Throughput: 562.2 output tok/s | 458.2 prompt tok/s (aggregate)
+==================================================================
 ```
 
 ## Resume (-append) Consistency Checks
@@ -349,9 +413,9 @@ printf 'sk-xxx' > ~/.csv_bench_key && chmod 600 ~/.csv_bench_key
 
 ## Notes
 
-- Questions are processed sequentially; API has no timeout by default (set with `-timeout`)
+- Questions run sequentially by default (`-c 1`), or concurrently via a worker pool (`-c N`); API has no timeout by default (set with `-timeout`)
 - Failed API calls auto-retry up to 3 times with increasing delay: 2s, 4s, 6s
 - In non `-append` mode, the results file is cleared at the start of each run for accurate statistics
-- In `-append <file>` mode, success records are read and reused from `<file>`; each new result is written immediately, and the file is rewritten sorted by `question_id` on completion (failed records are dropped)
-- Ctrl+C interruption loses only the in-flight question (results are flushed after every API call); use `-append <file>` next time to resume
+- In `-append <file>` mode, success records are read and reused from `<file>`; new results are buffered in memory and batch-flushed every `-flush-interval` seconds (default `60s`, set `0` for immediate write), and the file is rewritten sorted by `question_id` on completion (failed records are dropped)
+- Ctrl+C (`SIGINT`/`SIGTERM`) cancels in-flight requests and flushes all buffered completed results before exiting; use `-append <file>` next time to resume
 - Corrupted or truncated records in a results file (e.g. process killed mid-write) are discarded with a warning; their questions are re-run on resume

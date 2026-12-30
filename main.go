@@ -802,8 +802,7 @@ func printKeyMetrics(records []ResultRecord, wallTime time.Duration) {
 	var totalPromptTok, totalCompTok int
 	var sumTTFTMs, maxTTFTMs float64
 	var ttftCount int
-	var sumPrefillTPS, sumDecodeTPS, maxDecodeTPS float64
-	var prefillCount, decodeCount int
+	var maxDecodeTPS float64
 	var weightedPrefillTok, weightedDecodeTok int
 	var weightedPrefillSec, weightedDecodeSec float64
 
@@ -828,16 +827,8 @@ func printKeyMetrics(records []ResultRecord, wallTime time.Duration) {
 				weightedPrefillSec += r.TTFTMs / 1000.0
 			}
 		}
-		if r.PrefillTPS > 0 {
-			sumPrefillTPS += r.PrefillTPS
-			prefillCount++
-		}
-		if r.DecodeTPS > 0 {
-			sumDecodeTPS += r.DecodeTPS
-			if r.DecodeTPS > maxDecodeTPS {
-				maxDecodeTPS = r.DecodeTPS
-			}
-			decodeCount++
+		if r.DecodeTPS > maxDecodeTPS {
+			maxDecodeTPS = r.DecodeTPS
 		}
 		if r.CompletionTokens > 0 && r.LatencyMs > 0 {
 			decodeMs := r.LatencyMs
@@ -858,24 +849,18 @@ func printKeyMetrics(records []ResultRecord, wallTime time.Duration) {
 	if ttftCount > 0 {
 		fmt.Printf("TTFT (avg / max):     %.2fs / %.2fs\n", (sumTTFTMs/float64(ttftCount))/1000.0, maxTTFTMs/1000.0)
 	}
-	if prefillCount > 0 {
-		if weightedPrefillSec > 0 {
-			fmt.Printf("Prefill (per stream): weighted=%.1f tok/s | avg=%.1f tok/s\n",
-				float64(weightedPrefillTok)/weightedPrefillSec, sumPrefillTPS/float64(prefillCount))
-		} else {
-			fmt.Printf("Prefill (per stream): avg=%.1f tok/s\n", sumPrefillTPS/float64(prefillCount))
-		}
+	if weightedPrefillSec > 0 {
+		fmt.Printf("Prefill (per stream): %.1f tok/s\n", float64(weightedPrefillTok)/weightedPrefillSec)
 	}
 	if wallSec > 0 && totalPromptTok > 0 {
 		fmt.Printf("Prefill Throughput:   %.1f prompt tok/s (aggregate)\n", float64(totalPromptTok)/wallSec)
 	}
-	if decodeCount > 0 {
-		if weightedDecodeSec > 0 {
-			fmt.Printf("Decode (per stream):  weighted=%.1f tok/s | avg=%.1f tok/s (max=%.1f tok/s)\n",
-				float64(weightedDecodeTok)/weightedDecodeSec, sumDecodeTPS/float64(decodeCount), maxDecodeTPS)
+	if weightedDecodeSec > 0 {
+		if maxDecodeTPS > 0 {
+			fmt.Printf("Decode (per stream):  %.1f tok/s (max=%.1f tok/s)\n",
+				float64(weightedDecodeTok)/weightedDecodeSec, maxDecodeTPS)
 		} else {
-			fmt.Printf("Decode (per stream):  avg=%.1f tok/s (max=%.1f tok/s)\n",
-				sumDecodeTPS/float64(decodeCount), maxDecodeTPS)
+			fmt.Printf("Decode (per stream):  %.1f tok/s\n", float64(weightedDecodeTok)/weightedDecodeSec)
 		}
 	}
 	if wallSec > 0 && totalCompTok > 0 {
@@ -2013,8 +1998,6 @@ func printPerfSummary(records []ResultRecord, wallTime time.Duration, concurrenc
 	var totalPromptTok, totalCompTok int
 	var sumLatMs, minLatMs, maxLatMs float64
 	var ttfts []float64
-	var sumPrefillTPS, sumDecodeTPS float64
-	var prefillCount, decodeCount int
 	var weightedPrefillTok, weightedDecodeTok int
 	var weightedPrefillSec, weightedDecodeSec float64
 
@@ -2040,14 +2023,6 @@ func printPerfSummary(records []ResultRecord, wallTime time.Duration, concurrenc
 				weightedPrefillTok += r.PromptTokens
 				weightedPrefillSec += r.TTFTMs / 1000.0
 			}
-		}
-		if r.PrefillTPS > 0 {
-			sumPrefillTPS += r.PrefillTPS
-			prefillCount++
-		}
-		if r.DecodeTPS > 0 {
-			sumDecodeTPS += r.DecodeTPS
-			decodeCount++
 		}
 		if r.CompletionTokens > 0 && r.LatencyMs > 0 {
 			decodeMs := r.LatencyMs
@@ -2091,29 +2066,19 @@ func printPerfSummary(records []ResultRecord, wallTime time.Duration, concurrenc
 		fmt.Printf("TTFT (Prefill):   avg=%.2fs | p95=%.2fs | max=%.2fs\n",
 			(sumTTFT/float64(len(ttfts)))/1000.0, ttfts[p95Idx]/1000.0, ttfts[len(ttfts)-1]/1000.0)
 	}
-	if prefillCount > 0 {
-		if weightedPrefillSec > 0 {
-			fmt.Printf("Prefill Speed:    weighted=%.1f | avg=%.1f tok/s per stream (total %d prompt tokens)\n",
-				float64(weightedPrefillTok)/weightedPrefillSec, sumPrefillTPS/float64(prefillCount), totalPromptTok)
-		} else {
-			fmt.Printf("Prefill Speed:    avg=%.1f tok/s per stream (total %d prompt tokens)\n",
-				sumPrefillTPS/float64(prefillCount), totalPromptTok)
-		}
+	if weightedPrefillSec > 0 {
+		fmt.Printf("Prefill Speed:    %.1f tok/s per stream (total %d prompt tokens)\n",
+			float64(weightedPrefillTok)/weightedPrefillSec, totalPromptTok)
 	} else if totalPromptTok > 0 {
 		fmt.Printf("Prompt Tokens:    %d (enable -stream to measure TTFT & prefill tok/s)\n", totalPromptTok)
 	}
-	if decodeCount > 0 {
+	if weightedDecodeSec > 0 {
 		label := "Decode Speed"
 		if !stream {
 			label = "Output Speed"
 		}
-		if weightedDecodeSec > 0 {
-			fmt.Printf("%s:     weighted=%.1f | avg=%.1f tok/s per stream (total %d output tokens)\n",
-				label, float64(weightedDecodeTok)/weightedDecodeSec, sumDecodeTPS/float64(decodeCount), totalCompTok)
-		} else {
-			fmt.Printf("%s:     avg=%.1f tok/s per stream (total %d output tokens)\n",
-				label, sumDecodeTPS/float64(decodeCount), totalCompTok)
-		}
+		fmt.Printf("%s:     %.1f tok/s per stream (total %d output tokens)\n",
+			label, float64(weightedDecodeTok)/weightedDecodeSec, totalCompTok)
 	}
 	if wallSec > 0 && totalCompTok > 0 {
 		fmt.Printf("Total Throughput: %.1f output tok/s | %.1f prompt tok/s (aggregate)\n",

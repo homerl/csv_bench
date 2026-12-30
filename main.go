@@ -95,6 +95,11 @@ type ResultRecord struct {
 	CorrectAns       string   `json:"correct_answer"`
 	Model            string   `json:"model"`
 	Temperature      *float64 `json:"temperature,omitempty"`
+	TopP             *float64 `json:"top_p,omitempty"`
+	TopK             *int     `json:"top_k,omitempty"`
+	MinP             *float64 `json:"min_p,omitempty"`
+	ReasoningEffort  string   `json:"reasoning_effort,omitempty"`
+	ExtraBody        string   `json:"extra_body,omitempty"`
 	MaxTokens        int      `json:"max_tokens,omitempty"`
 	BaseURL          string   `json:"base_url"`
 	ModelAns         string   `json:"model_answer"`
@@ -111,17 +116,18 @@ type ResultRecord struct {
 	Timestamp        string   `json:"timestamp"`
 }
 
-type StreamOptions struct {
-	IncludeUsage bool `json:"include_usage"`
+type SamplingParams struct {
+	Temperature     *float64
+	TopP            *float64
+	TopK            *int
+	MinP            *float64
+	ReasoningEffort string
+	ExtraBody       map[string]any
+	ExtraBodyRaw    string
 }
 
-type APIRequest struct {
-	Model         string         `json:"model"`
-	Messages      []APIMessage   `json:"messages"`
-	Temperature   *float64       `json:"temperature,omitempty"`
-	MaxTokens     int            `json:"max_tokens,omitempty"`
-	Stream        bool           `json:"stream,omitempty"`
-	StreamOptions *StreamOptions `json:"stream_options,omitempty"`
+type StreamOptions struct {
+	IncludeUsage bool `json:"include_usage"`
 }
 
 type APIMessage struct {
@@ -152,6 +158,11 @@ func main() {
 	baseURL := flag.String("base-url", envOr("OPENAI_BASE_URL", "https://api.openai.com/v1"), "API base URL (default: $OPENAI_BASE_URL, else https://api.openai.com/v1)")
 	model := flag.String("model", "gpt-4o", "Model name")
 	tempStr := flag.String("temp", "", "Temperature (empty = use model default)")
+	topPStr := flag.String("top-p", "", "top_p sampling parameter (empty = server default)")
+	topKStr := flag.String("top-k", "", "top_k sampling parameter (empty = server default)")
+	minPStr := flag.String("min-p", "", "min_p sampling parameter (empty = server default)")
+	reasoningEffort := flag.String("reasoning-effort", "", "Reasoning effort level, e.g. low/medium/high/none (empty = omit)")
+	extraBodyStr := flag.String("extra-body", "", "Extra JSON object merged into request body, e.g. '{\"chat_template_kwargs\":{\"enable_thinking\":false}}'")
 	maxTokens := flag.Int("max-tokens", 0, "Max tokens in response (0=server default)")
 	dsType := flag.String("t", "", "Test type: aime/math mmlu/choice fillin(FillInEval), leave empty for auto-detect")
 	debugLevel := flag.Int("d", 0, "Debug level: 0=off, 1=print API request/response JSON")
@@ -198,15 +209,56 @@ func main() {
 	// resultsFile: local variable, set by -append or auto-generated
 	resultsFile := ""
 
-	// Parse temperature: nil means not set (use model default)
-	var tempPtr *float64
+	// Parse sampling parameters & extra-body
+	var tempPtr, topPPtr, minPPtr *float64
+	var topKPtr *int
 	if *tempStr != "" {
 		t, err := strconv.ParseFloat(*tempStr, 64)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "error: invalid temperature value: %s\n", *tempStr)
+			fmt.Fprintf(os.Stderr, "error: invalid -temp value: %s\n", *tempStr)
 			os.Exit(1)
 		}
 		tempPtr = &t
+	}
+	if *topPStr != "" {
+		v, err := strconv.ParseFloat(*topPStr, 64)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: invalid -top-p value: %s\n", *topPStr)
+			os.Exit(1)
+		}
+		topPPtr = &v
+	}
+	if *topKStr != "" {
+		v, err := strconv.Atoi(*topKStr)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: invalid -top-k value: %s\n", *topKStr)
+			os.Exit(1)
+		}
+		topKPtr = &v
+	}
+	if *minPStr != "" {
+		v, err := strconv.ParseFloat(*minPStr, 64)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: invalid -min-p value: %s\n", *minPStr)
+			os.Exit(1)
+		}
+		minPPtr = &v
+	}
+	var extraBodyMap map[string]any
+	if strings.TrimSpace(*extraBodyStr) != "" {
+		if err := json.Unmarshal([]byte(*extraBodyStr), &extraBodyMap); err != nil {
+			fmt.Fprintf(os.Stderr, "error: invalid -extra-body JSON object: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	sampling := SamplingParams{
+		Temperature:     tempPtr,
+		TopP:            topPPtr,
+		TopK:            topKPtr,
+		MinP:            minPPtr,
+		ReasoningEffort: strings.TrimSpace(*reasoningEffort),
+		ExtraBody:       extraBodyMap,
+		ExtraBodyRaw:    strings.TrimSpace(*extraBodyStr),
 	}
 
 	if *apiKey == "" {
@@ -234,6 +286,11 @@ func main() {
 		fmt.Println("  -base-url   API URL (default https://api.openai.com/v1)")
 		fmt.Println("  -model      Model name (default gpt-4o)")
 		fmt.Println("  -temp       Temperature (empty = use model default)")
+		fmt.Println("  -top-p      top_p sampling parameter (empty = server default)")
+		fmt.Println("  -top-k      top_k sampling parameter (empty = server default)")
+		fmt.Println("  -min-p      min_p sampling parameter (empty = server default)")
+		fmt.Println("  -reasoning-effort  Reasoning effort level, e.g. low/medium/high/none")
+		fmt.Println("  -extra-body Extra JSON object merged into request body (e.g. chat_template_kwargs, min_k)")
 		fmt.Println("  -max-tokens Max output tokens (0=server default, default 0)")
 		fmt.Println("  -t          Test type: aime/math mmlu/choice fillin(FillInEval), leave empty for auto-detect")
 		fmt.Println("  -d N        Debug level: 0=off, 1=print API request/response JSON")
@@ -458,14 +515,19 @@ func main() {
 				correctAnsStr := strings.Join(q.Answers, "; ")
 
 				record := ResultRecord{
-					Dataset:    *dataset,
-					QuestionID: questionID,
-					Problem:    q.Problem,
-					CorrectAns: correctAnsStr,
-					Model:      *model,
-					Temperature: tempPtr,
-					MaxTokens:  *maxTokens,
-					BaseURL:    *baseURL,
+					Dataset:         *dataset,
+					QuestionID:      questionID,
+					Problem:         q.Problem,
+					CorrectAns:      correctAnsStr,
+					Model:           *model,
+					Temperature:     sampling.Temperature,
+					TopP:            sampling.TopP,
+					TopK:            sampling.TopK,
+					MinP:            sampling.MinP,
+					ReasoningEffort: sampling.ReasoningEffort,
+					ExtraBody:       sampling.ExtraBodyRaw,
+					MaxTokens:       *maxTokens,
+					BaseURL:         *baseURL,
 				}
 
 				// API call (with retry)
@@ -484,7 +546,7 @@ func main() {
 						}
 					}
 					prompt := buildPrompt(dc, dsTypeStr, q)
-					res, err := callAPI(ctx, client, *baseURL, *apiKey, *model, prompt, tempPtr, *maxTokens, *stream, *debugLevel)
+					res, err := callAPI(ctx, client, *baseURL, *apiKey, *model, prompt, sampling, *maxTokens, *stream, *debugLevel)
 					if err != nil {
 						if ctx.Err() != nil {
 							return
@@ -1328,24 +1390,40 @@ func envOr(name, def string) string {
 
 // --- API call ---
 
-func callAPI(ctx context.Context, client *http.Client, baseURL, apiKey, model, prompt string, temperature *float64, maxTokens int, stream bool, debugLevel int) (APICallResult, error) {
-	reqBody := APIRequest{
-		Model: model,
-		Messages: []APIMessage{
-			{Role: "user", Content: prompt},
-		},
-		MaxTokens: maxTokens,
+func callAPI(ctx context.Context, client *http.Client, baseURL, apiKey, model, prompt string, sampling SamplingParams, maxTokens int, stream bool, debugLevel int) (APICallResult, error) {
+	reqMap := make(map[string]any)
+	// Merge -extra-body keys first so explicit CLI flags always take precedence
+	for k, v := range sampling.ExtraBody {
+		reqMap[k] = v
 	}
-	// Only set temperature if explicitly provided (not nil)
-	if temperature != nil {
-		reqBody.Temperature = temperature
+	reqMap["model"] = model
+	reqMap["messages"] = []APIMessage{
+		{Role: "user", Content: prompt},
+	}
+	if maxTokens > 0 {
+		reqMap["max_tokens"] = maxTokens
+	}
+	if sampling.Temperature != nil {
+		reqMap["temperature"] = *sampling.Temperature
+	}
+	if sampling.TopP != nil {
+		reqMap["top_p"] = *sampling.TopP
+	}
+	if sampling.TopK != nil {
+		reqMap["top_k"] = *sampling.TopK
+	}
+	if sampling.MinP != nil {
+		reqMap["min_p"] = *sampling.MinP
+	}
+	if sampling.ReasoningEffort != "" {
+		reqMap["reasoning_effort"] = sampling.ReasoningEffort
 	}
 	if stream {
-		reqBody.Stream = true
-		reqBody.StreamOptions = &StreamOptions{IncludeUsage: true}
+		reqMap["stream"] = true
+		reqMap["stream_options"] = StreamOptions{IncludeUsage: true}
 	}
 
-	payload, err := json.Marshal(reqBody)
+	payload, err := json.Marshal(reqMap)
 	if err != nil {
 		return APICallResult{}, fmt.Errorf("failed to serialize request: %v", err)
 	}

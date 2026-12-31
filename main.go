@@ -109,6 +109,7 @@ type ResultRecord struct {
 	Error            string   `json:"error,omitempty"`
 	PromptTokens     int      `json:"prompt_tokens,omitempty"`
 	CompletionTokens int      `json:"completion_tokens,omitempty"`
+	FinishReason     string   `json:"finish_reason,omitempty"`
 	TTFTMs           float64  `json:"ttft_ms,omitempty"`
 	LatencyMs        float64  `json:"latency_ms,omitempty"`
 	PrefillTPS       float64  `json:"prefill_tps,omitempty"`
@@ -139,6 +140,7 @@ type APICallResult struct {
 	Content          string
 	PromptTokens     int
 	CompletionTokens int
+	FinishReason     string
 	TTFTMs           float64
 	LatencyMs        float64
 	PrefillTPS       float64
@@ -563,10 +565,11 @@ func main() {
 					break
 				}
 
-				record.Timestamp = time.Now().Format(time.RFC3339)
+				record.Timestamp = time.Now().Format(time.RFC3339Nano)
 				record.ModelAns = callRes.Content
 				record.PromptTokens = callRes.PromptTokens
 				record.CompletionTokens = callRes.CompletionTokens
+				record.FinishReason = callRes.FinishReason
 				record.TTFTMs = callRes.TTFTMs
 				record.LatencyMs = callRes.LatencyMs
 				record.PrefillTPS = callRes.PrefillTPS
@@ -672,7 +675,19 @@ collectLoop:
 
 	// Final summary (accuracy + timing/throughput stats)
 	printSummary(resultsFile)
-	printPerfSummary(runRecords, wallTime, *concurrency, *stream)
+	if isAppend {
+		allRecords := make([]ResultRecord, 0, len(successRecords))
+		hasStream := *stream
+		for _, r := range successRecords {
+			allRecords = append(allRecords, *r)
+			if r.TTFTMs > 0 {
+				hasStream = true
+			}
+		}
+		printPerfSummary(allRecords, estimateActiveWallTime(allRecords), 0, hasStream)
+	} else {
+		printPerfSummary(runRecords, wallTime, *concurrency, *stream)
+	}
 }
 
 func printRecordProgress(completed, total int, record ResultRecord) {
@@ -691,6 +706,10 @@ func printRecordProgress(completed, total int, record ResultRecord) {
 	} else {
 		fmt.Printf("  Timing: total=%.2fs | prompt=%d tok | output=%d tok | avg_out=%.1f tok/s\n",
 			latSec, record.PromptTokens, record.CompletionTokens, record.DecodeTPS)
+	}
+	if exhausted, reason := isContextExhausted(record); exhausted {
+		fmt.Printf("  [WARNING] Context exhausted (%s, total=%d tok = %d prompt + %d output) — possible infinite loop\n",
+			reason, record.PromptTokens+record.CompletionTokens, record.PromptTokens, record.CompletionTokens)
 	}
 	fmt.Printf("  Model answer: %.300s...\n", record.ModelAns)
 	fmt.Printf("  Extracted: %q  Expected: %q\n", record.Extracted, record.CorrectAns)
@@ -791,82 +810,368 @@ func runRejudge(resultsFile string) {
 	}
 	wallTime := estimateActiveWallTime(deduped)
 	printPerfSummary(deduped, wallTime, 0, hasStream)
-	printKeyMetrics(deduped, wallTime)
 }
 
-func printKeyMetrics(records []ResultRecord, wallTime time.Duration) {
-	if len(records) == 0 {
-		return
-	}
-	var total, correct int
-	var totalPromptTok, totalCompTok int
-	var sumTTFTMs, maxTTFTMs float64
-	var ttftCount int
-	var maxDecodeTPS float64
-	var weightedPrefillTok, weightedDecodeTok int
-	var weightedPrefillSec, weightedDecodeSec float64
+type peakMetrics struct {
+	prefillPeakTPS   float64
+	prefillPeakConc  int
+	decodePeakTPS    float64
+	decodePeakConc   int
+	totalPeakTPS     float64
+	totalPeakConc    int
+	totalPeakPrefill float64
+	totalPeakDecode  float64
+	activePrefillTok int
+	activePrefillSec float64
+}
 
-	for _, r := range records {
-		total++
-		if r.Correct != nil && *r.Correct {
-			correct++
-		}
-		if r.ModelAns == "" {
+type timedSpan struct {
+	qid       int
+	start     float64
+	ttftEnd   float64
+	end       float64
+	promptTok int
+	prefillR  float64 // promptTok / ttftSec (0 if no TTFT)
+	decodeR   float64 // completionTok / decodeSec (0 if no decode)
+}
+
+type timeInterval struct {
+	a, b float64
+}
+
+func maxIntervalOverlap(ivs []timeInterval) int {
+	if len(ivs) == 0 {
+		return 0
+	}
+	type ev struct {
+		t float64
+		d int
+	}
+	events := make([]ev, 0, len(ivs)*2)
+	for _, iv := range ivs {
+		if iv.b <= iv.a {
 			continue
 		}
-		totalPromptTok += r.PromptTokens
-		totalCompTok += r.CompletionTokens
+		events = append(events, ev{iv.a, 1}, ev{iv.b, -1})
+	}
+	sort.Slice(events, func(i, j int) bool {
+		if events[i].t != events[j].t {
+			return events[i].t < events[j].t
+		}
+		// Process ends (-1) before starts (+1) at identical timestamps
+		return events[i].d < events[j].d
+	})
+	cur, mx := 0, 0
+	for _, e := range events {
+		cur += e.d
+		if cur > mx {
+			mx = cur
+		}
+	}
+	return mx
+}
+
+// computePeakMetrics reconstructs request timelines to find:
+//  1. Prefill Peak: max completed prompt tokens/sec over any single-stream or multi-stream
+//     contained prefill window (no queue-wait double counting).
+//  2. Decode Peak: max aggregate decode tokens/sec over concurrent active decode streams.
+//  3. Prefill+Decode Peak: max combined tokens/sec across all prefill and decode windows.
+//  4. Active Prefill wall time (union of [start, ttftEnd] intervals, excluding decode-only tail).
+func computePeakMetrics(records []ResultRecord) peakMetrics {
+	var pm peakMetrics
+	var spans []timedSpan
+	hasSubsec := false
+
+	for _, r := range records {
+		if r.ModelAns == "" || r.LatencyMs <= 0 {
+			continue
+		}
+		ttftSec := 0.0
 		if r.TTFTMs > 0 {
-			sumTTFTMs += r.TTFTMs
-			if r.TTFTMs > maxTTFTMs {
-				maxTTFTMs = r.TTFTMs
-			}
-			ttftCount++
-			if r.PromptTokens > 0 {
-				weightedPrefillTok += r.PromptTokens
-				weightedPrefillSec += r.TTFTMs / 1000.0
-			}
+			ttftSec = r.TTFTMs / 1000.0
 		}
-		if r.DecodeTPS > maxDecodeTPS {
-			maxDecodeTPS = r.DecodeTPS
+		latSec := r.LatencyMs / 1000.0
+		decSec := latSec
+		if ttftSec > 0 && latSec > ttftSec {
+			decSec = latSec - ttftSec
 		}
-		if r.CompletionTokens > 0 && r.LatencyMs > 0 {
-			decodeMs := r.LatencyMs
-			if r.TTFTMs > 0 && r.LatencyMs > r.TTFTMs {
-				decodeMs = r.LatencyMs - r.TTFTMs
+		ptps := 0.0
+		if ttftSec > 0 && r.PromptTokens > 0 {
+			ptps = float64(r.PromptTokens) / ttftSec
+		}
+		dtps := 0.0
+		if decSec > 0 && r.CompletionTokens > 0 {
+			dtps = float64(r.CompletionTokens) / decSec
+		}
+
+		// Always consider single-stream (c=1) peaks directly from monotonic durations
+		if ptps > pm.prefillPeakTPS {
+			pm.prefillPeakTPS = ptps
+			pm.prefillPeakConc = 1
+		}
+		if dtps > pm.decodePeakTPS {
+			pm.decodePeakTPS = dtps
+			pm.decodePeakConc = 1
+		}
+		if dtps > pm.totalPeakTPS {
+			pm.totalPeakTPS = dtps
+			pm.totalPeakConc = 1
+			pm.totalPeakPrefill = 0
+			pm.totalPeakDecode = dtps
+		}
+
+		if r.Timestamp == "" {
+			continue
+		}
+		endT, err := time.Parse(time.RFC3339Nano, r.Timestamp)
+		if err != nil {
+			continue
+		}
+		if strings.Contains(r.Timestamp, ".") {
+			hasSubsec = true
+		}
+		endSec := float64(endT.UnixNano()) / 1e9
+		startSec := endSec - latSec
+		ttftEnd := startSec + ttftSec
+		spans = append(spans, timedSpan{
+			qid:       r.QuestionID,
+			start:     startSec,
+			ttftEnd:   ttftEnd,
+			end:       endSec,
+			promptTok: r.PromptTokens,
+			prefillR:  ptps,
+			decodeR:   dtps,
+		})
+	}
+	if len(spans) == 0 {
+		return pm
+	}
+
+	// Legacy RFC3339 timestamps truncate to integer seconds, which can create <1s fake
+	// overlaps between sequential jobs on the same worker. Require >=1.0s for multi-stream
+	// overlap windows on legacy files; sub-second timestamps allow 50ms windows.
+	minMultiDur := 1.0
+	if hasSubsec {
+		minMultiDur = 0.05
+	}
+
+	// 1. Decode sweep: peak aggregate decode rate & decode windows
+	type decEv struct {
+		t    float64
+		dc   int
+		rate float64
+	}
+	var decEvents []decEv
+	for _, s := range spans {
+		if s.decodeR > 0 && s.end > s.ttftEnd {
+			decEvents = append(decEvents,
+				decEv{t: s.ttftEnd, dc: 1, rate: s.decodeR},
+				decEv{t: s.end, dc: -1, rate: -s.decodeR},
+			)
+		}
+	}
+	sort.Slice(decEvents, func(i, j int) bool {
+		if decEvents[i].t != decEvents[j].t {
+			return decEvents[i].t < decEvents[j].t
+		}
+		return decEvents[i].dc < decEvents[j].dc
+	})
+
+	type decWin struct {
+		w0, w1 float64
+		rate   float64
+		conc   int
+	}
+	var decWindows []decWin
+	curC := 0
+	curRate := 0.0
+	for i := 0; i+1 < len(decEvents); i++ {
+		curC += decEvents[i].dc
+		curRate += decEvents[i].rate
+		dt := decEvents[i+1].t - decEvents[i].t
+		if curC >= 1 && dt >= minMultiDur {
+			decWindows = append(decWindows, decWin{
+				w0: decEvents[i].t, w1: decEvents[i+1].t, rate: curRate, conc: curC,
+			})
+			if curRate > pm.decodePeakTPS {
+				pm.decodePeakTPS = curRate
+				pm.decodePeakConc = curC
 			}
-			weightedDecodeTok += r.CompletionTokens
-			weightedDecodeSec += decodeMs / 1000.0
 		}
 	}
 
-	wallSec := wallTime.Seconds()
-	fmt.Println("\n================== Key Metrics ==================")
-	fmt.Printf("Accuracy:             %.1f%% (%d/%d)\n", float64(correct)/float64(total)*100, correct, total)
-	if wallSec > 0 {
-		fmt.Printf("Wall Time:            %.2fs\n", wallSec)
+	// Helper: decode tokens & active decode intervals overlapping [w0, w1]
+	decodeInWindow := func(w0, w1 float64, contained map[int]bool) (float64, []timeInterval) {
+		var dtok float64
+		var ivs []timeInterval
+		for _, s := range spans {
+			if s.decodeR <= 0 || s.end <= s.ttftEnd {
+				continue
+			}
+			ov0 := w0
+			if s.ttftEnd > ov0 {
+				ov0 = s.ttftEnd
+			}
+			ov1 := w1
+			if s.end < ov1 {
+				ov1 = s.end
+			}
+			if ov1 <= ov0 {
+				continue
+			}
+			if !hasSubsec && !contained[s.qid] {
+				if (ov1-ov0) < 1.0 && !(s.ttftEnd <= w0 && s.end >= w0+1.0) {
+					continue
+				}
+			}
+			dtok += s.decodeR * (ov1 - ov0)
+			ivs = append(ivs, timeInterval{a: ov0, b: ov1})
+		}
+		return dtok, ivs
 	}
-	if ttftCount > 0 {
-		fmt.Printf("TTFT (avg / max):     %.2fs / %.2fs\n", (sumTTFTMs/float64(ttftCount))/1000.0, maxTTFTMs/1000.0)
-	}
-	if weightedPrefillSec > 0 {
-		fmt.Printf("Prefill (per stream): %.1f tok/s\n", float64(weightedPrefillTok)/weightedPrefillSec)
-	}
-	if wallSec > 0 && totalPromptTok > 0 {
-		fmt.Printf("Prefill Throughput:   %.1f prompt tok/s (aggregate)\n", float64(totalPromptTok)/wallSec)
-	}
-	if weightedDecodeSec > 0 {
-		if maxDecodeTPS > 0 {
-			fmt.Printf("Decode (per stream):  %.1f tok/s (max=%.1f tok/s)\n",
-				float64(weightedDecodeTok)/weightedDecodeSec, maxDecodeTPS)
-		} else {
-			fmt.Printf("Decode (per stream):  %.1f tok/s\n", float64(weightedDecodeTok)/weightedDecodeSec)
+
+	// Collect prefill spans
+	var preSpans []timedSpan
+	for _, s := range spans {
+		if s.prefillR > 0 && s.ttftEnd > s.start {
+			preSpans = append(preSpans, s)
+			pm.activePrefillTok += s.promptTok
 		}
 	}
-	if wallSec > 0 && totalCompTok > 0 {
-		fmt.Printf("Decode Throughput:    %.1f output tok/s (aggregate)\n", float64(totalCompTok)/wallSec)
+
+	// Check decode windows for Prefill+Decode Peak
+	for _, dw := range decWindows {
+		dur := dw.w1 - dw.w0
+		var ptok int
+		var pIvs []timeInterval
+		contained := make(map[int]bool)
+		for _, s := range preSpans {
+			if s.start >= dw.w0-1e-9 && s.ttftEnd <= dw.w1+1e-9 {
+				ptok += s.promptTok
+				pIvs = append(pIvs, timeInterval{a: s.start, b: s.ttftEnd})
+				contained[s.qid] = true
+			}
+		}
+		prate := float64(ptok) / dur
+		trate := prate + dw.rate
+		if trate > pm.totalPeakTPS {
+			tc := dw.conc
+			if len(pIvs) > 0 {
+				_, dIvs := decodeInWindow(dw.w0, dw.w1, contained)
+				tc = maxIntervalOverlap(append(pIvs, dIvs...))
+			}
+			pm.totalPeakTPS = trate
+			pm.totalPeakConc = tc
+			pm.totalPeakPrefill = prate
+			pm.totalPeakDecode = dw.rate
+		}
 	}
-	fmt.Println("=================================================")
+
+	if len(preSpans) == 0 {
+		return pm
+	}
+
+	// 2. Single-stream prefill windows for Prefill+Decode Peak
+	for _, s := range preSpans {
+		dur := s.ttftEnd - s.start
+		contained := map[int]bool{s.qid: true}
+		dtok, dIvs := decodeInWindow(s.start, s.ttftEnd, contained)
+		drate := dtok / dur
+		trate := s.prefillR + drate
+		if trate > pm.totalPeakTPS {
+			ivs := append([]timeInterval{{a: s.start, b: s.ttftEnd}}, dIvs...)
+			pm.totalPeakTPS = trate
+			pm.totalPeakConc = maxIntervalOverlap(ivs)
+			pm.totalPeakPrefill = s.prefillR
+			pm.totalPeakDecode = drate
+		}
+	}
+
+	// 3. Group prefill spans into connected clusters -> active prefill duration & multi-stream peaks
+	sort.Slice(preSpans, func(i, j int) bool {
+		return preSpans[i].start < preSpans[j].start
+	})
+	type preCluster struct {
+		start, end float64
+		items      []timedSpan
+	}
+	var clusters []preCluster
+	for _, s := range preSpans {
+		if len(clusters) == 0 || s.start > clusters[len(clusters)-1].end {
+			clusters = append(clusters, preCluster{
+				start: s.start,
+				end:   s.ttftEnd,
+				items: []timedSpan{s},
+			})
+		} else {
+			last := &clusters[len(clusters)-1]
+			if s.ttftEnd > last.end {
+				last.end = s.ttftEnd
+			}
+			last.items = append(last.items, s)
+		}
+	}
+
+	for _, c := range clusters {
+		pm.activePrefillSec += c.end - c.start
+		if len(c.items) < 2 {
+			continue
+		}
+		// Within each connected cluster, test contained windows [s_i, te_j]
+		for i := range c.items {
+			w0 := c.items[i].start
+			// Gather items starting at or after w0, sorted by ttftEnd
+			var cand []timedSpan
+			for j := i; j < len(c.items); j++ {
+				if c.items[j].start >= w0-1e-9 {
+					cand = append(cand, c.items[j])
+				}
+			}
+			if len(cand) < 2 {
+				continue
+			}
+			sort.Slice(cand, func(a, b int) bool {
+				return cand[a].ttftEnd < cand[b].ttftEnd
+			})
+			ptok := 0
+			for k := range cand {
+				ptok += cand[k].promptTok
+				if k+1 < len(cand) && cand[k+1].ttftEnd == cand[k].ttftEnd {
+					continue
+				}
+				if k+1 < 2 {
+					continue
+				}
+				w1 := cand[k].ttftEnd
+				dur := w1 - w0
+				if dur < minMultiDur {
+					continue
+				}
+				prate := float64(ptok) / dur
+				pIvs := make([]timeInterval, k+1)
+				contained := make(map[int]bool, k+1)
+				for m := 0; m <= k; m++ {
+					pIvs[m] = timeInterval{a: cand[m].start, b: cand[m].ttftEnd}
+					contained[cand[m].qid] = true
+				}
+				if prate > pm.prefillPeakTPS {
+					pm.prefillPeakTPS = prate
+					pm.prefillPeakConc = maxIntervalOverlap(pIvs)
+				}
+				dtok, dIvs := decodeInWindow(w0, w1, contained)
+				drate := dtok / dur
+				trate := prate + drate
+				if trate > pm.totalPeakTPS {
+					pm.totalPeakTPS = trate
+					pm.totalPeakConc = maxIntervalOverlap(append(pIvs, dIvs...))
+					pm.totalPeakPrefill = prate
+					pm.totalPeakDecode = drate
+				}
+			}
+		}
+	}
+
+	return pm
 }
 
 // estimateActiveWallTime reconstructs active wall time from record timestamps and latencies
@@ -881,7 +1186,7 @@ func estimateActiveWallTime(records []ResultRecord) time.Duration {
 		if r.ModelAns == "" || r.LatencyMs <= 0 || r.Timestamp == "" {
 			continue
 		}
-		end, err := time.Parse(time.RFC3339, r.Timestamp)
+		end, err := time.Parse(time.RFC3339Nano, r.Timestamp)
 		if err != nil {
 			continue
 		}
@@ -1610,7 +1915,8 @@ func callAPI(ctx context.Context, client *http.Client, baseURL, apiKey, model, p
 
 	var result struct {
 		Choices []struct {
-			Message struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
 				Content          string `json:"content"`
 				ReasoningContent string `json:"reasoning_content"` // DeepSeek-style providers
 				Reasoning        string `json:"reasoning"`         // OpenRouter-style providers
@@ -1635,6 +1941,7 @@ func callAPI(ctx context.Context, client *http.Client, baseURL, apiKey, model, p
 		Content:          content,
 		PromptTokens:     result.Usage.PromptTokens,
 		CompletionTokens: result.Usage.CompletionTokens,
+		FinishReason:     result.Choices[0].FinishReason,
 		LatencyMs:        float64(totalDur.Microseconds()) / 1000.0,
 	}
 	if totalDur.Seconds() > 0 && out.CompletionTokens > 0 {
@@ -1648,6 +1955,7 @@ func parseStreamResponse(body io.Reader, tStart time.Time, debugLevel int) (APIC
 	var contentBuf, reasoningBuf strings.Builder
 	var firstTokenTime time.Time
 	var promptTokens, completionTokens, tokenChunks int
+	var finishReason string
 
 	for {
 		line, err := br.ReadString('\n')
@@ -1663,7 +1971,8 @@ func parseStreamResponse(body io.Reader, tStart time.Time, debugLevel int) (APIC
 				}
 				var chunk struct {
 					Choices []struct {
-						Delta struct {
+						FinishReason string `json:"finish_reason"`
+						Delta        struct {
 							Content          string `json:"content"`
 							ReasoningContent string `json:"reasoning_content"`
 							Reasoning        string `json:"reasoning"`
@@ -1685,6 +1994,9 @@ func parseStreamResponse(body io.Reader, tStart time.Time, debugLevel int) (APIC
 						}
 					}
 					if len(chunk.Choices) > 0 {
+						if chunk.Choices[0].FinishReason != "" {
+							finishReason = chunk.Choices[0].FinishReason
+						}
 						d := chunk.Choices[0].Delta
 						rPiece := d.ReasoningContent
 						if rPiece == "" {
@@ -1727,6 +2039,7 @@ func parseStreamResponse(body io.Reader, tStart time.Time, debugLevel int) (APIC
 		Content:          content,
 		PromptTokens:     promptTokens,
 		CompletionTokens: completionTokens,
+		FinishReason:     finishReason,
 		LatencyMs:        float64(totalDur.Microseconds()) / 1000.0,
 	}
 	if !firstTokenTime.IsZero() {
@@ -1946,6 +2259,26 @@ func (js *jsonScanner) Record() []byte {
 	return js.buf
 }
 
+// isContextExhausted reports whether a record hit max_tokens or the model's context window limit.
+// Uses finish_reason="length" when present, and falls back to token-boundary heuristics for legacy files.
+func isContextExhausted(r ResultRecord) (bool, string) {
+	if r.FinishReason == "length" {
+		return true, "finish_reason=length"
+	}
+	if r.MaxTokens > 0 && r.CompletionTokens >= r.MaxTokens {
+		return true, fmt.Sprintf("hit max_tokens=%d", r.MaxTokens)
+	}
+	if r.FinishReason == "" && r.CompletionTokens >= 16384 {
+		totalTok := r.PromptTokens + r.CompletionTokens
+		for _, limit := range []int{32768, 65536, 131072, 262144, 524288, 1048576} {
+			if totalTok >= limit-64 && totalTok <= limit+64 {
+				return true, fmt.Sprintf("hit ~%dK ctx limit", limit/1024)
+			}
+		}
+	}
+	return false, ""
+}
+
 // --- Summary ---
 
 func printSummary(path string) {
@@ -1956,8 +2289,15 @@ func printSummary(path string) {
 	}
 	defer f.Close()
 
+	type exhaustedItem struct {
+		qid    int
+		prompt int
+		comp   int
+		reason string
+	}
 	var total, correct, wrong, unchecked int
 	var ds string
+	var exhausted []exhaustedItem
 	scanner := newJSONScanner(f)
 	for scanner.Next() {
 		var record ResultRecord
@@ -1975,6 +2315,14 @@ func printSummary(path string) {
 		} else {
 			unchecked++
 		}
+		if hit, reason := isContextExhausted(record); hit {
+			exhausted = append(exhausted, exhaustedItem{
+				qid:    record.QuestionID,
+				prompt: record.PromptTokens,
+				comp:   record.CompletionTokens,
+				reason: reason,
+			})
+		}
 	}
 
 	fmt.Printf("\n================== Summary (%s) ==================\n", ds)
@@ -1985,6 +2333,16 @@ func printSummary(path string) {
 	if total > 0 {
 		rate := float64(correct) / float64(total) * 100
 		fmt.Printf("Accuracy: %.1f%% (= correct / total; wrong and unchecked both lower it)\n", rate)
+	}
+	if len(exhausted) > 0 {
+		sort.Slice(exhausted, func(i, j int) bool { return exhausted[i].qid < exhausted[j].qid })
+		fmt.Printf("Ctx Exhausted: %d (possible loop/truncation):\n", len(exhausted))
+		for _, e := range exhausted {
+			fmt.Printf("  - question_id=%d (total=%d tok: %d prompt + %d output, %s)\n",
+				e.qid, e.prompt+e.comp, e.prompt, e.comp, e.reason)
+		}
+	} else {
+		fmt.Printf("Ctx Exhausted: 0\n")
 	}
 	fmt.Printf("Results file: %s\n", path)
 	fmt.Println("==============================================")
@@ -1997,6 +2355,7 @@ func printPerfSummary(records []ResultRecord, wallTime time.Duration, concurrenc
 	var okCount int
 	var totalPromptTok, totalCompTok int
 	var sumLatMs, minLatMs, maxLatMs float64
+	var maxDecodeTPS float64
 	var ttfts []float64
 	var weightedPrefillTok, weightedDecodeTok int
 	var weightedPrefillSec, weightedDecodeSec float64
@@ -2024,6 +2383,9 @@ func printPerfSummary(records []ResultRecord, wallTime time.Duration, concurrenc
 				weightedPrefillSec += r.TTFTMs / 1000.0
 			}
 		}
+		if r.DecodeTPS > maxDecodeTPS {
+			maxDecodeTPS = r.DecodeTPS
+		}
 		if r.CompletionTokens > 0 && r.LatencyMs > 0 {
 			decodeMs := r.LatencyMs
 			if r.TTFTMs > 0 && r.LatencyMs > r.TTFTMs {
@@ -2038,22 +2400,23 @@ func printPerfSummary(records []ResultRecord, wallTime time.Duration, concurrenc
 		return
 	}
 
+	peaks := computePeakMetrics(records)
 	wallSec := wallTime.Seconds()
 	if concurrency > 0 {
 		fmt.Printf("\n================== Performance (c=%d, stream=%v) ==================\n", concurrency, stream)
 	} else {
 		fmt.Printf("\n================== Performance (from records, stream=%v) ==================\n", stream)
 	}
-	fmt.Printf("Completed:        %d/%d questions\n", okCount, len(records))
+	fmt.Printf("Completed:            %d/%d questions\n", okCount, len(records))
 	if wallSec > 0 {
 		if concurrency > 0 {
-			fmt.Printf("Total Wall Time:  %.2fs\n", wallSec)
+			fmt.Printf("Total Wall Time:      %.2fs\n", wallSec)
 		} else {
-			fmt.Printf("Est. Wall Time:   %.2fs\n", wallSec)
+			fmt.Printf("Est. Wall Time:       %.2fs\n", wallSec)
 		}
 	}
 	if sumLatMs > 0 {
-		fmt.Printf("Per-Question Time: avg=%.2fs | min=%.2fs | max=%.2fs\n",
+		fmt.Printf("Per-Question Time:    avg=%.2fs | min=%.2fs | max=%.2fs\n",
 			(sumLatMs/float64(okCount))/1000.0, minLatMs/1000.0, maxLatMs/1000.0)
 	}
 	if len(ttfts) > 0 {
@@ -2063,26 +2426,45 @@ func printPerfSummary(records []ResultRecord, wallTime time.Duration, concurrenc
 			sumTTFT += v
 		}
 		p95Idx := int(float64(len(ttfts)-1) * 0.95)
-		fmt.Printf("TTFT (Prefill):   avg=%.2fs | p95=%.2fs | max=%.2fs\n",
+		fmt.Printf("TTFT (Prefill):       avg=%.2fs | p95=%.2fs | max=%.2fs\n",
 			(sumTTFT/float64(len(ttfts)))/1000.0, ttfts[p95Idx]/1000.0, ttfts[len(ttfts)-1]/1000.0)
 	}
+	if peaks.prefillPeakTPS > 0 {
+		fmt.Printf("Prefill Peak:         %.1f tok/s (c=%d)\n", peaks.prefillPeakTPS, peaks.prefillPeakConc)
+	}
+	if peaks.decodePeakTPS > 0 {
+		fmt.Printf("Decode Peak:          %.1f tok/s (c=%d)\n", peaks.decodePeakTPS, peaks.decodePeakConc)
+	}
+	if peaks.totalPeakTPS > 0 && len(ttfts) > 0 {
+		fmt.Printf("Prefill+Decode Peak:  %.1f tok/s (c=%d: %.1f + %.1f)\n",
+			peaks.totalPeakTPS, peaks.totalPeakConc, peaks.totalPeakPrefill, peaks.totalPeakDecode)
+	}
 	if weightedPrefillSec > 0 {
-		fmt.Printf("Prefill Speed:    %.1f tok/s per stream (total %d prompt tokens)\n",
+		fmt.Printf("Prefill (per stream): %.1f tok/s (weighted avg, total %d prompt tokens)\n",
 			float64(weightedPrefillTok)/weightedPrefillSec, totalPromptTok)
 	} else if totalPromptTok > 0 {
-		fmt.Printf("Prompt Tokens:    %d (enable -stream to measure TTFT & prefill tok/s)\n", totalPromptTok)
+		fmt.Printf("Prompt Tokens:        %d (enable -stream to measure TTFT & prefill tok/s)\n", totalPromptTok)
+	}
+	if peaks.activePrefillSec > 0 && peaks.activePrefillTok > 0 {
+		fmt.Printf("Prefill Active Avg:   %.1f tok/s (active %.2fs)\n",
+			float64(peaks.activePrefillTok)/peaks.activePrefillSec, peaks.activePrefillSec)
 	}
 	if weightedDecodeSec > 0 {
-		label := "Decode Speed"
+		label := "Decode (per stream):"
 		if !stream {
-			label = "Output Speed"
+			label = "Output (per stream):"
 		}
-		fmt.Printf("%s:     %.1f tok/s per stream (total %d output tokens)\n",
-			label, float64(weightedDecodeTok)/weightedDecodeSec, totalCompTok)
+		if maxDecodeTPS > 0 {
+			fmt.Printf("%-21s %.1f tok/s (weighted avg, max=%.1f tok/s, total %d output tokens)\n",
+				label, float64(weightedDecodeTok)/weightedDecodeSec, maxDecodeTPS, totalCompTok)
+		} else {
+			fmt.Printf("%-21s %.1f tok/s (weighted avg, total %d output tokens)\n",
+				label, float64(weightedDecodeTok)/weightedDecodeSec, totalCompTok)
+		}
 	}
-	if wallSec > 0 && totalCompTok > 0 {
-		fmt.Printf("Total Throughput: %.1f output tok/s | %.1f prompt tok/s (aggregate)\n",
-			float64(totalCompTok)/wallSec, float64(totalPromptTok)/wallSec)
+	if wallSec > 0 && (totalPromptTok+totalCompTok) > 0 {
+		fmt.Printf("Total Throughput:     %.1f tok/s (%.1f prompt + %.1f output, aggregate)\n",
+			float64(totalPromptTok+totalCompTok)/wallSec, float64(totalPromptTok)/wallSec, float64(totalCompTok)/wallSec)
 	}
-	fmt.Println("==================================================================")
+	fmt.Println("=============================================================================")
 }

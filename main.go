@@ -821,8 +821,11 @@ type peakMetrics struct {
 	totalPeakConc    int
 	totalPeakPrefill float64
 	totalPeakDecode  float64
-	activePrefillTok int
-	activePrefillSec float64
+	activePrefillTok      int
+	activePrefillSec      float64
+	activeDecodeTok       int
+	activeDecodeSec       float64
+	activeDecodeStreamSec float64
 }
 
 type timedSpan struct {
@@ -831,6 +834,7 @@ type timedSpan struct {
 	ttftEnd   float64
 	end       float64
 	promptTok int
+	compTok   int
 	prefillR  float64 // promptTok / ttftSec (0 if no TTFT)
 	decodeR   float64 // completionTok / decodeSec (0 if no decode)
 }
@@ -939,6 +943,7 @@ func computePeakMetrics(records []ResultRecord) peakMetrics {
 			ttftEnd:   ttftEnd,
 			end:       endSec,
 			promptTok: r.PromptTokens,
+			compTok:   r.CompletionTokens,
 			prefillR:  ptps,
 			decodeR:   dtps,
 		})
@@ -964,6 +969,8 @@ func computePeakMetrics(records []ResultRecord) peakMetrics {
 	var decEvents []decEv
 	for _, s := range spans {
 		if s.decodeR > 0 && s.end > s.ttftEnd {
+			pm.activeDecodeTok += s.compTok
+			pm.activeDecodeStreamSec += s.end - s.ttftEnd
 			decEvents = append(decEvents,
 				decEv{t: s.ttftEnd, dc: 1, rate: s.decodeR},
 				decEv{t: s.end, dc: -1, rate: -s.decodeR},
@@ -989,6 +996,9 @@ func computePeakMetrics(records []ResultRecord) peakMetrics {
 		curC += decEvents[i].dc
 		curRate += decEvents[i].rate
 		dt := decEvents[i+1].t - decEvents[i].t
+		if curC >= 1 && dt > 0 {
+			pm.activeDecodeSec += dt
+		}
 		if curC >= 1 && dt >= minMultiDur {
 			decWindows = append(decWindows, decWin{
 				w0: decEvents[i].t, w1: decEvents[i+1].t, rate: curRate, conc: curC,
@@ -2083,18 +2093,31 @@ func extractAnswer(modelOutput string, re *regexp.Regexp) string {
 	if re == nil {
 		return ""
 	}
-	all := re.FindAllStringSubmatch(modelOutput, -1)
-	if len(all) > 0 {
-		raw := all[len(all)-1][1]
-		// For greedy captures that may include trailing explanation text after the
-		// answer (e.g. fillin type regex capturing to EOF), truncate at the first
-		// blank line so only the answer block is kept.
-		if idx := strings.Index(raw, "\n\n"); idx >= 0 {
-			raw = raw[:idx]
+	// Find the LAST match even when the regex is greedy to EOF (e.g. fillin's [\s\S]*):
+	// advancing by loc[0]+1 allows matching later occurrences inside the greedy span.
+	var raw string
+	found := false
+	for pos := 0; pos < len(modelOutput); {
+		loc := re.FindStringSubmatchIndex(modelOutput[pos:])
+		if loc == nil {
+			break
 		}
-		return strings.TrimSpace(raw)
+		if len(loc) >= 4 && loc[2] >= 0 && loc[3] >= 0 {
+			raw = modelOutput[pos+loc[2] : pos+loc[3]]
+			found = true
+		}
+		pos += loc[0] + 1
 	}
-	return ""
+	if !found {
+		return ""
+	}
+	// For greedy captures that may include trailing explanation text after the
+	// answer (e.g. fillin type regex capturing to EOF), truncate at the first
+	// blank line so only the answer block is kept.
+	if idx := strings.Index(raw, "\n\n"); idx >= 0 {
+		raw = raw[:idx]
+	}
+	return strings.TrimSpace(raw)
 }
 
 func compareAnswer(extracted, correct, compareMode string) bool {
@@ -2460,6 +2483,17 @@ func printPerfSummary(records []ResultRecord, wallTime time.Duration, concurrenc
 		} else {
 			fmt.Printf("%-21s %.1f tok/s (weighted avg, total %d output tokens)\n",
 				label, float64(weightedDecodeTok)/weightedDecodeSec, totalCompTok)
+		}
+	}
+	if peaks.activeDecodeSec > 0 && peaks.activeDecodeTok > 0 {
+		avgDecode := float64(peaks.activeDecodeTok) / peaks.activeDecodeSec
+		avgConc := peaks.activeDecodeStreamSec / peaks.activeDecodeSec
+		if wallSec > 0 {
+			fmt.Printf("Decode Active Avg:    %.1f tok/s (active %.2fs, avg c=%.1f, wall %.1f tok/s)\n",
+				avgDecode, peaks.activeDecodeSec, avgConc, float64(totalCompTok)/wallSec)
+		} else {
+			fmt.Printf("Decode Active Avg:    %.1f tok/s (active %.2fs, avg c=%.1f)\n",
+				avgDecode, peaks.activeDecodeSec, avgConc)
 		}
 	}
 	if wallSec > 0 && (totalPromptTok+totalCompTok) > 0 {
